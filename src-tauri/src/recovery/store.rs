@@ -15,11 +15,26 @@ use crate::files::paths::recovery_dir;
 use crate::session::RecoverySnapshot;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Maximum number of recovery files retained globally (housekeeping bound).
 const MAX_RECOVERY_FILES: usize = 50;
+
+/// Minimum wall-clock interval between throttled snapshot writes for the same
+/// recovery key. Snapshots are periodic by design; without this gate every
+/// debounced edit costs a full-document serialize + fsync + directory scan.
+const MIN_WRITE_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Last throttled-write time per recovery key (bounded by the number of
+/// documents opened during this app run).
+fn last_writes() -> &'static Mutex<HashMap<String, Instant>> {
+    static LAST: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    LAST.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 /// The on-disk snapshot shape (§6.3). `snake_case` keys are mapped to
 /// camelCase in shared-protocol for the frontend.
@@ -67,9 +82,26 @@ pub fn entry_from_snapshot(snap: RecoverySnapshot) -> RecoveryEntry {
     }
 }
 
-/// Persist a snapshot to the recovery directory (atomic). Overwrites any prior
-/// snapshot for the same recovery key (we keep only the newest per document).
+/// Persist a snapshot to the recovery directory (atomic), throttled to at
+/// most one write per recovery key per [`MIN_WRITE_INTERVAL`]. Overwrites any
+/// prior snapshot for the same key (we keep only the newest per document).
+/// Use [`write_snapshot_forced`] when a snapshot MUST hit the disk now.
 pub fn write_snapshot(entry: &RecoveryEntry) -> Result<(), SidecarError> {
+    {
+        let mut last = last_writes().lock().expect("recovery throttle lock");
+        match last.get(&entry.recovery_key) {
+            Some(t) if t.elapsed() < MIN_WRITE_INTERVAL => return Ok(()),
+            _ => {
+                last.insert(entry.recovery_key.clone(), Instant::now());
+            }
+        }
+    }
+    write_snapshot_forced(entry)
+}
+
+/// Unthrottled variant of [`write_snapshot`] for writes that must not be
+/// skipped (e.g. re-persisting a restored snapshot).
+pub fn write_snapshot_forced(entry: &RecoveryEntry) -> Result<(), SidecarError> {
     let dir = recovery_dir()?;
     fs::create_dir_all(&dir).map_err(|e| {
         SidecarError::new(
@@ -167,31 +199,31 @@ pub fn delete_all() -> Result<usize, SidecarError> {
 }
 
 /// Keep the recovery dir from growing without bound: if there are more than
-/// `MAX_RECOVERY_FILES` snapshots, drop the oldest by `captured_at`.
+/// `MAX_RECOVERY_FILES` snapshots, drop the oldest. Ordering uses file
+/// modification times — no snapshot contents are read or parsed here (this
+/// runs after every snapshot write and used to O(total-recovery-bytes) parse).
 fn housekeep(dir: &std::path::Path) {
     let Ok(items) = fs::read_dir(dir) else {
         return;
     };
-    let mut files: Vec<(PathBuf, String)> = Vec::new();
+    let mut files: Vec<(SystemTime, PathBuf)> = Vec::new();
     for item in items.flatten() {
         let path = item.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
         }
-        let captured = fs::read_to_string(&path)
-            .ok()
-            .and_then(|t| serde_json::from_str::<RecoveryEntry>(&t).ok())
-            .map(|e| e.captured_at)
-            .unwrap_or_default();
-        files.push((path, captured));
+        let modified = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        files.push((modified, path));
     }
     if files.len() <= MAX_RECOVERY_FILES {
         return;
     }
-    // Sort oldest-first by captured_at; delete the surplus oldest.
-    files.sort_by(|a, b| a.1.cmp(&b.1));
+    // Sort oldest-first by mtime; delete the surplus oldest.
+    files.sort_by_key(|(modified, _)| *modified);
     let surplus = files.len().saturating_sub(MAX_RECOVERY_FILES);
-    for (path, _) in files.into_iter().take(surplus) {
+    for (_, path) in files.into_iter().take(surplus) {
         let _ = fs::remove_file(path);
     }
 }

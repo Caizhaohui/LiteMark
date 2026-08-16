@@ -68,7 +68,13 @@ export function usePreview({
   manualToken = 0,
 }: UsePreviewOptions): PreviewState & { requestManualPreview: () => void } {
   const [state, setState] = useState<PreviewState>(empty);
-  const [manualBump, setManualBump] = useState(0);
+  // Only exists to re-run the effect when the user requests a manual preview
+  // while content is otherwise unchanged (e.g. degraded >5 MiB documents).
+  const [manualTick, setManualTick] = useState(0);
+  /** Pending manual requests — consumed one-shot by the effect. */
+  const manualPendingRef = useRef(0);
+  /** Last `manualToken` value already consumed (token bumps are one-shot too). */
+  const lastManualTokenRef = useRef(0);
   const revisionRef = useRef(0);
   const timerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastSessionRef = useRef<string | null>(null);
@@ -76,14 +82,18 @@ export function usePreview({
   const firstPreviewForSessionRef = useRef(true);
 
   const requestManualPreview = useCallback(() => {
-    setManualBump((n) => n + 1);
+    manualPendingRef.current += 1;
+    setManualTick((n) => n + 1);
   }, []);
 
   useEffect(() => {
     // Session changed: clear preview and treat next content as a "first open".
+    // NOTE: revisionRef is deliberately NOT reset. It is a monotonic counter
+    // across sessions; resetting it would let an in-flight render from the
+    // previous session collide with the new session's first revision number
+    // and clobber the preview with the wrong document's HTML.
     if (sessionId !== lastSessionRef.current) {
       lastSessionRef.current = sessionId;
-      revisionRef.current = 0;
       firstPreviewForSessionRef.current = true;
       setState(empty);
     }
@@ -99,12 +109,21 @@ export function usePreview({
       return;
     }
 
+    // Manual preview requests are ONE-SHOT: consume them here. A sticky flag
+    // would permanently disable debouncing — after one manual preview every
+    // keystroke in every document would render immediately (full render IPC +
+    // DOMPurify + innerHTML per key).
+    const manual =
+      manualPendingRef.current > 0 || manualToken > lastManualTokenRef.current;
+    manualPendingRef.current = 0;
+    lastManualTokenRef.current = manualToken;
+
     const bytes = byteLength(content);
     const reduced = bytes >= PREVIEW_THRESHOLDS.fullPreviewBytes;
     const degraded = bytes > PREVIEW_THRESHOLDS.reducedPreviewBytes;
 
     // > 5 MiB: only render when the user explicitly requests it.
-    if (degraded && manualBump === 0 && manualToken === 0) {
+    if (degraded && !manual) {
       setState((prev) => ({
         ...prev,
         contentBytes: bytes,
@@ -118,8 +137,7 @@ export function usePreview({
 
     // P1-2: open / tab switch / manual request → immediate; typing → debounce.
     const isFirstForSession = firstPreviewForSessionRef.current;
-    const immediate =
-      isFirstForSession || manualBump > 0 || manualToken > 0;
+    const immediate = isFirstForSession || manual;
     if (isFirstForSession) {
       firstPreviewForSessionRef.current = false;
     }
@@ -156,8 +174,14 @@ export function usePreview({
             options,
           });
 
-          // Stale result — a newer edit already superseded this render.
-          if (result.revision !== revisionRef.current) {
+          // Stale result — a newer edit or a session switch superseded this
+          // render. Check both the revision and the session: the revision is
+          // monotonic across sessions, and the session guard is defense in
+          // depth against any future reintroduction of a reset.
+          if (
+            sessionId !== lastSessionRef.current ||
+            result.revision !== revisionRef.current
+          ) {
             return;
           }
 
@@ -174,6 +198,7 @@ export function usePreview({
             degraded,
           });
         } catch (e) {
+          if (sessionId !== lastSessionRef.current) return;
           if (revision !== revisionRef.current) return;
           const err = cmd.toCoreError(e);
           setState((prev) => ({
@@ -200,7 +225,7 @@ export function usePreview({
         timerRef.current = null;
       }
     };
-  }, [sessionId, content, enabled, manualBump, manualToken]);
+  }, [sessionId, content, enabled, manualTick, manualToken]);
 
   return { ...state, requestManualPreview };
 }

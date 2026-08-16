@@ -7,7 +7,7 @@
  * The output path is authorized by the Rust core.
  */
 
-import { getNotebook, resolveLogicalFilePath } from "./notebook-pool.js";
+import { getNotebook, parseSafeInput, resolveLogicalFilePath } from "./notebook-pool.js";
 import { emitExportProgress } from "../events.js";
 import { beginJob, endJob, throwIfCancelled } from "../jobs.js";
 import * as fs from "node:fs/promises";
@@ -45,7 +45,7 @@ export async function exportHtml(opts: ExportHtmlOptions): Promise<ExportHtmlRes
     throwIfCancelled(jobId);
 
     const offline = opts.offline ?? true;
-    const parsed = await engine.parseMD(opts.markdown, {
+    const parsed = await engine.parseMD(parseSafeInput(opts.markdown), {
       isForPreview: false,
       useRelativeFilePath: false,
       hideFrontMatter: false,

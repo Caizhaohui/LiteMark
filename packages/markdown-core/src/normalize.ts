@@ -25,6 +25,10 @@ export function normalizeMarkdown(input: string): string {
   s = lines.join("\n");
   s = s.replace(/\n{3,}/g, "\n\n");
   s = s.replace(/^\n+/, "");
+  // Trailing blank lines are incidental (the hybrid serializer always ends
+  // with a single newline; raw protection pads placeholders with blank
+  // lines) — trim them so only real content differences block a roundtrip.
+  s = s.replace(/\n+$/, "");
   if (s.length > 0 && !s.endsWith("\n")) {
     s += "\n";
   }

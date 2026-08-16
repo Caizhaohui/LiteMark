@@ -20,7 +20,7 @@ use tauri::AppHandle;
 
 #[derive(Clone)]
 pub struct SidecarManager {
-    sidecar: Arc<Mutex<Option<Sidecar>>>,
+    sidecar: Arc<Mutex<Option<Arc<Sidecar>>>>,
     app: Arc<Mutex<Option<AppHandle>>>,
 }
 
@@ -46,44 +46,31 @@ impl SidecarManager {
     /// Spawn the sidecar if needed and issue a `ping` so Node + crossnote load
     /// before the first real preview (P1 warm path).
     ///
-    /// Safe to call repeatedly; concurrent callers serialize on the mutex.
+    /// Safe to call repeatedly. The ping runs OUTSIDE the manager lock so a
+    /// slow cold start never blocks concurrent render requests.
     pub async fn ensure_warm(&self) -> Result<(), SidecarError> {
         let started = std::time::Instant::now();
-        let mut guard = self.sidecar.lock().await;
-        if guard.is_none() {
-            let app = self.app.lock().await.clone();
-            log::info!("[sidecar] warm: spawning…");
-            let sidecar = Sidecar::spawn_with_events(app).await?;
-            // Force protocol handshake / module load path.
-            match sidecar
-                .request_with_timeout(
-                    "ping",
-                    serde_json::json!({ "sentAt": "warm" }),
-                    Duration::from_secs(30),
-                )
-                .await
-            {
-                Ok(_) => {
-                    log::info!(
-                        "[sidecar] warm: ready in {} ms",
-                        started.elapsed().as_millis()
-                    );
-                }
-                Err(e) => {
-                    log::warn!("[sidecar] warm: ping failed after spawn: {e}");
-                    // Keep the process if still alive; next request may recover.
-                }
+        let (sidecar, fresh) = self.acquire_or_spawn().await?;
+        let deadline = if fresh {
+            Duration::from_secs(30)
+        } else {
+            Duration::from_secs(5)
+        };
+        // Force protocol handshake / module load path.
+        match sidecar
+            .request_with_timeout("ping", serde_json::json!({ "sentAt": "warm" }), deadline)
+            .await
+        {
+            Ok(_) => {
+                log::info!(
+                    "[sidecar] warm: ready in {} ms",
+                    started.elapsed().as_millis()
+                );
             }
-            *guard = Some(sidecar);
-        } else if let Some(sidecar) = guard.as_ref() {
-            // Already running — cheap liveness check.
-            let _ = sidecar
-                .request_with_timeout("ping", serde_json::json!({}), Duration::from_secs(5))
-                .await;
-            log::debug!(
-                "[sidecar] warm: already running ({} ms)",
-                started.elapsed().as_millis()
-            );
+            Err(e) => {
+                log::warn!("[sidecar] warm: ping failed: {e}");
+                // Keep the process if still alive; next request may recover.
+            }
         }
         Ok(())
     }
@@ -101,10 +88,7 @@ impl SidecarManager {
         params: Value,
         deadline: Duration,
     ) -> Result<Value, SidecarError> {
-        match self
-            .request_once(method, params.clone(), deadline)
-            .await
-        {
+        match self.request_once(method, params.clone(), deadline).await {
             Ok(v) => Ok(v),
             Err(e) if e.code == ErrorCode::SidecarCrashed => {
                 self.restart().await?;
@@ -120,23 +104,37 @@ impl SidecarManager {
         params: Value,
         deadline: Duration,
     ) -> Result<Value, SidecarError> {
-        let mut guard = self.sidecar.lock().await;
-        if guard.is_none() {
-            let app = self.app.lock().await.clone();
-            let sidecar = Sidecar::spawn_with_events(app).await?;
-            *guard = Some(sidecar);
-        }
-        let sidecar = guard.as_ref().expect("sidecar present");
-        sidecar
-            .request_with_timeout(method, params, deadline)
-            .await
+        // The lock guards only the slot lookup/spawn; the request itself runs
+        // outside it so one long export (or a hung render) cannot serialize
+        // every other sidecar call behind it.
+        let (sidecar, _fresh) = self.acquire_or_spawn().await?;
+        sidecar.request_with_timeout(method, params, deadline).await
     }
 
-    /// Drop the current sidecar so the next request respawns it.
-    pub async fn restart(&self) -> Result<(), SidecarError> {
+    /// Return the live sidecar handle, spawning it first if needed. The
+    /// manager lock is released before this returns.
+    async fn acquire_or_spawn(&self) -> Result<(Arc<Sidecar>, bool), SidecarError> {
         let mut guard = self.sidecar.lock().await;
-        if let Some(s) = guard.take() {
+        if let Some(existing) = guard.as_ref() {
+            return Ok((existing.clone(), false));
+        }
+        let app = self.app.lock().await.clone();
+        let sidecar = Arc::new(Sidecar::spawn_with_events(app).await?);
+        *guard = Some(sidecar.clone());
+        Ok((sidecar, true))
+    }
+
+    /// Drop the current sidecar so the next request respawns it: graceful
+    /// `shutdown` first (lets Node flush stdout and clean up its own child
+    /// processes), then a hard kill if the process is still alive.
+    pub async fn restart(&self) -> Result<(), SidecarError> {
+        let old = {
+            let mut guard = self.sidecar.lock().await;
+            guard.take()
+        };
+        if let Some(s) = old {
             s.shutdown().await;
+            s.kill().await;
         }
         Ok(())
     }

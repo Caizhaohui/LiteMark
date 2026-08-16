@@ -168,6 +168,13 @@ impl SessionManager {
             })??;
         let mut g = self.inner.lock().await;
         if let Some(s) = g.sessions.get_mut(session_id) {
+            // Clear any recovery snapshot filed under the OLD identity before
+            // switching keys — the caller only knows the new key afterwards,
+            // and the old-key snapshot would otherwise survive and offer
+            // stale content on the next launch.
+            if let Err(e) = crate::recovery::delete_snapshot(&s.recovery_key) {
+                log::warn!("[session] could not clear old-key recovery snapshot: {e}");
+            }
             // Recompute recovery key for the new path so future snapshots file
             // under the new identity.
             let new_key = path

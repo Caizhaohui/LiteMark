@@ -96,15 +96,22 @@ pub async fn export_html(
         .job_id
         .clone()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let session = sessions.get(&params.session_id).await.map_err(command_err)?;
+    let session = sessions
+        .get(&params.session_id)
+        .await
+        .map_err(command_err)?;
     let markdown = params.markdown.unwrap_or_else(|| session.content.clone());
     let logical = session
         .file_path
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned());
 
-    let output = authorize_export_path(&params.output_path, &["html", "htm"], session.file_path.as_deref())
-        .map_err(command_err)?;
+    let output = authorize_export_path(
+        &params.output_path,
+        &["html", "htm"],
+        session.file_path.as_deref(),
+    )
+    .map_err(command_err)?;
 
     emit_progress(
         &app,
@@ -163,7 +170,10 @@ pub async fn export_pdf(
         .job_id
         .clone()
         .unwrap_or_else(|| Uuid::new_v4().to_string());
-    let session = sessions.get(&params.session_id).await.map_err(command_err)?;
+    let session = sessions
+        .get(&params.session_id)
+        .await
+        .map_err(command_err)?;
     let markdown = params.markdown.unwrap_or_else(|| session.content.clone());
     let logical = session
         .file_path
@@ -232,11 +242,13 @@ pub async fn cancel_export(
         .request_with_timeout("cancelJob", params, Duration::from_secs(5))
         .await
     {
-        Ok(v) => Ok(v
-            .get("cancelled")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(true)),
-        Err(e) if matches!(e.code, ErrorCode::SidecarCrashed | ErrorCode::SidecarStartFailed) => {
+        Ok(v) => Ok(v.get("cancelled").and_then(|x| x.as_bool()).unwrap_or(true)),
+        Err(e)
+            if matches!(
+                e.code,
+                ErrorCode::SidecarCrashed | ErrorCode::SidecarStartFailed
+            ) =>
+        {
             Ok(false)
         }
         Err(e) => Err(command_err(e)),
@@ -398,7 +410,10 @@ fn authorize_export_path(
             std::fs::create_dir_all(parent).map_err(|e| {
                 SidecarError::new(
                     ErrorCode::FilePermissionDenied,
-                    format!("could not create export directory {}: {e}", parent.display()),
+                    format!(
+                        "could not create export directory {}: {e}",
+                        parent.display()
+                    ),
                 )
             })?;
         }
@@ -449,16 +464,12 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let md = dir.path().join("note.md");
         fs::write(&md, b"# hi").unwrap();
-        let err = authorize_export_path(&md.to_string_lossy(), &["md", "pdf"], Some(&md))
-            .unwrap_err();
+        let err =
+            authorize_export_path(&md.to_string_lossy(), &["md", "pdf"], Some(&md)).unwrap_err();
         // extension md not allowed for pdf list — use pdf with same path trick:
         let pdf_named_md = md.clone();
-        let err2 = authorize_export_path(
-            &pdf_named_md.to_string_lossy(),
-            &["md"],
-            Some(&md),
-        )
-        .unwrap_err();
+        let err2 =
+            authorize_export_path(&pdf_named_md.to_string_lossy(), &["md"], Some(&md)).unwrap_err();
         assert_eq!(err2.code, ErrorCode::PathNotAuthorized);
         let _ = err;
     }

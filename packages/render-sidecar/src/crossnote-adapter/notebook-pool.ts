@@ -95,10 +95,37 @@ interface CacheEntry {
   configKey: string;
 }
 
+/**
+ * Upper bound on cached notebooks. Each Notebook owns a markdown-it instance
+ * plus per-file MarkdownEngine caches, and crossnote never evicts those
+ * engines by itself — without a bound, a long session accumulates one engine
+ * set per opened document (and one more per distinct theme/renderer combo).
+ * The Map's insertion order doubles as the LRU order.
+ */
+const MAX_CACHED_NOTEBOOKS = 8;
+
 const notebookCache = new Map<string, CacheEntry>();
 
 function configKey(options: RenderOptions | undefined): string {
   return JSON.stringify(options ?? null);
+}
+
+/** Evict least-recently-used notebooks beyond the bound, freeing their
+ * per-file engine caches (best-effort). */
+function evictOverLimit(): void {
+  while (notebookCache.size > MAX_CACHED_NOTEBOOKS) {
+    const oldestKey = notebookCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const entry = notebookCache.get(oldestKey);
+    notebookCache.delete(oldestKey);
+    if (entry) {
+      try {
+        entry.notebook.clearAllNoteMarkdownEngineCaches();
+      } catch {
+        /* best-effort; the notebook is dropped either way */
+      }
+    }
+  }
 }
 
 /**
@@ -115,6 +142,9 @@ export async function getNotebook(
   const key = `${resolvedNotebookPath}::${configKey(options)}`;
   const cached = notebookCache.get(key);
   if (cached) {
+    // Refresh LRU recency (re-insert at the end).
+    notebookCache.delete(key);
+    notebookCache.set(key, cached);
     return { notebook: cached.notebook, notebookPath: cached.notebookPath };
   }
   const config = { ...getDefaultNotebookConfig(), ...resolveConfig(options) };
@@ -127,12 +157,23 @@ export async function getNotebook(
     notebookPath: resolvedNotebookPath,
     configKey: key,
   });
+  evictOverLimit();
   return { notebook, notebookPath: resolvedNotebookPath };
 }
 
 /** Drop all cached notebooks. Used on shutdown and in tests. */
 export function clearNotebookCache(): void {
   notebookCache.clear();
+}
+
+/**
+ * crossnote's parseMD falls back to reading the file at the engine's
+ * logicalFilePath when the input string is EMPTY. Every parseMD call site
+ * must pass its markdown through this helper so an emptied-out document can
+ * never cause a read of the (possibly stale) file on disk.
+ */
+export function parseSafeInput(markdown: string): string {
+  return markdown.length === 0 ? " " : markdown;
 }
 
 /**

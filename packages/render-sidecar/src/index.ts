@@ -10,6 +10,7 @@
  */
 
 import * as readline from "node:readline";
+import { writeSync } from "node:fs";
 import {
   isKnownMethod,
   isSidecarRequest,
@@ -22,11 +23,22 @@ import { dispatch } from "./dispatch.js";
 import { handlers } from "./handlers/index.js";
 import { SIDECAR_VERSION } from "./handlers/index.js";
 import { emitEvent } from "./events.js";
+import { cancelAllJobs } from "./jobs.js";
 
 const stdoutWrite = (frame: string): void => {
-  // writeSync guarantees ordering and avoids backpressure races on stdout.
-  // Append the newline that delimits frames.
-  process.stdout.write(frame + "\n", "utf8");
+  // Synchronous write guarantees the full frame reaches the host BEFORE any
+  // process.exit(): an async process.stdout.write can be truncated on Windows
+  // pipes when the process exits right after (the shutdown response itself
+  // would be at risk). Loop to handle partial writes; ignore EPIPE (host gone).
+  try {
+    const buf = Buffer.from(frame + "\n", "utf8");
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += writeSync(1, buf, offset, buf.length - offset);
+    }
+  } catch {
+    /* stdout closed — nothing to do */
+  }
 };
 
 const log = {
@@ -57,12 +69,40 @@ function trackInflight(): () => void {
   };
 }
 
+/** Wait until no requests are in flight, or `ms` elapses (whichever first). */
+async function waitForIdleOrTimeout(ms: number): Promise<void> {
+  const deadline = Date.now() + ms;
+  while (inflight > 0 && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+}
+
+async function shutdownSequence(reason: string): Promise<void> {
+  log.info(`shutting down: ${reason}`);
+  // Give in-flight requests a bounded moment to finish and reply…
+  await waitForIdleOrTimeout(3_000);
+  // …then run every job's cleanup (kill browser children, remove temp
+  // profile dirs). Exiting without this leaks Chrome processes and
+  // `litemark-pdf-*` directories on Windows.
+  try {
+    await cancelAllJobs();
+  } catch (e) {
+    log.error(
+      `shutdown cleanup failed: ${e instanceof Error ? e.message : String(e)}`,
+    );
+  }
+  // stdout writes are synchronous (see stdoutWrite), so every frame —
+  // including the shutdown response — is already flushed to the host.
+  process.exit(0);
+}
+
 function gracefulShutdown(reason: string): void {
   if (shuttingDown) return;
   shuttingDown = true;
-  log.info(`shutting down: ${reason}`);
-  // Flush is handled by Node on exit. Give in-flight requests a moment.
-  setImmediate(() => {
+  shutdownSequence(reason).catch((e) => {
+    log.error(
+      `shutdown sequence failed: ${e instanceof Error ? e.message : String(e)}`,
+    );
     process.exit(0);
   });
 }

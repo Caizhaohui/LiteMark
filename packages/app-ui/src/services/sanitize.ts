@@ -10,7 +10,16 @@ import DOMPurify from "dompurify";
 
 /** Schemes allowed on href/src after sanitization. */
 const ALLOWED_URI_REGEXP =
-  /^(?:(?:https?|mailto|tel|lmlocal):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i;
+  /^(?![/\\]{2})(?:(?:https?|mailto|tel|lmlocal):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i;
+
+/**
+ * CSS constructs that must never survive in a `style` attribute:
+ * `url(...)` can exfiltrate to / load from remote origins (the URI regexp
+ * above does not apply to CSS), and the rest are legacy script vectors.
+ * A style containing any of these is dropped wholesale (conservative).
+ */
+const DANGEROUS_CSS_RE =
+  /url\s*\(|expression\s*\(|javascript:|-moz-binding|behavior\s*:|@import/i;
 
 /**
  * Sanitize rendered Markdown HTML for safe insertion into the preview.
@@ -57,23 +66,32 @@ export function sanitizePreviewHtml(dirty: string): string {
   });
 }
 
-// Hook: force-rel noreferrer on external anchors; block javascript: leftovers.
+// Hook: force-rel noreferrer on external anchors; block javascript: leftovers;
+// scrub dangerous CSS; strip residual event handlers. Uses `Element` (not
+// HTMLElement) so SVG-namespace nodes (Mermaid <svg>, MathML annotations) get
+// the same treatment — SVGElement is not an HTMLElement.
 DOMPurify.addHook("afterSanitizeAttributes", (node) => {
-  if (node instanceof HTMLElement) {
-    if (node.tagName === "A") {
-      const href = node.getAttribute("href") ?? "";
-      if (/^\s*javascript:/i.test(href)) {
-        node.removeAttribute("href");
-      } else if (/^https?:/i.test(href) || /^mailto:/i.test(href) || /^tel:/i.test(href)) {
-        node.setAttribute("rel", "noopener noreferrer");
-        // Leave target unset; we intercept clicks and open via Rust.
-      }
+  if (!(node instanceof Element)) return;
+  // Anchor tags: HTML serializes as "A", SVG anchors as "a".
+  if (node.tagName === "A" || node.tagName === "a") {
+    const href = node.getAttribute("href") ?? "";
+    if (/^\s*javascript:/i.test(href)) {
+      node.removeAttribute("href");
+    } else if (/^https?:/i.test(href) || /^mailto:/i.test(href) || /^tel:/i.test(href)) {
+      node.setAttribute("rel", "noopener noreferrer");
+      // Leave target unset; we intercept clicks and open via Rust.
     }
-    // Strip any residual event-handler attributes DOMPurify might leave on SVG.
-    for (const attr of Array.from(node.attributes)) {
-      if (attr.name.toLowerCase().startsWith("on")) {
-        node.removeAttribute(attr.name);
-      }
+  }
+  if (node.hasAttribute("style")) {
+    const css = node.getAttribute("style") ?? "";
+    if (DANGEROUS_CSS_RE.test(css)) {
+      node.removeAttribute("style");
+    }
+  }
+  // Strip any residual event-handler attributes DOMPurify might leave.
+  for (const attr of Array.from(node.attributes)) {
+    if (attr.name.toLowerCase().startsWith("on")) {
+      node.removeAttribute(attr.name);
     }
   }
 });

@@ -34,10 +34,7 @@ impl PendingCliFiles {
 
     /// Peek without consuming (used to prioritize sidecar warm on CLI open).
     pub fn peek(&self) -> Vec<String> {
-        self.files
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.files.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     /// Append more paths (e.g. if we ever buffer before the UI is ready).
@@ -101,9 +98,7 @@ fn is_markdown_path(path: &Path) -> bool {
 
 /// Filter a list of argv strings (already collected) into markdown file paths.
 pub fn filter_file_args(argv: impl IntoIterator<Item = String>) -> Vec<String> {
-    argv.into_iter()
-        .filter_map(|a| normalize_arg(&a))
-        .collect()
+    argv.into_iter().filter_map(|a| normalize_arg(&a)).collect()
 }
 
 #[cfg(test)]

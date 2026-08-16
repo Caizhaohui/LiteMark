@@ -8,6 +8,7 @@
  */
 
 import {
+  ERROR_CODES,
   isSidecarRequest,
   err as errEnvelope,
   ok as okEnvelope,
@@ -35,6 +36,9 @@ export function sidecarError(
 ): SidecarError {
   return { code, message, details };
 }
+
+/** Methods whose unexpected failures are export failures. */
+const EXPORT_METHODS: ReadonlySet<string> = new Set(["exportHtml", "exportPdf"]);
 
 /** Is the thrown value a SidecarError we built ourselves? */
 function isSidecarError(value: unknown): value is SidecarError {
@@ -72,13 +76,18 @@ export async function dispatch(
     if (isSidecarError(e)) {
       return errEnvelope(id, e);
     }
-    // Handlers may throw Error with name set to a known code (e.g. BROWSER_NOT_FOUND).
-    if (e instanceof Error && e.name && e.name !== "Error") {
+    // Some adapter code throws Error instances whose `name` was set to a
+    // protocol code (e.g. BROWSER_NOT_FOUND). Forward the name ONLY when it
+    // is a known protocol code — anything else (TypeError, AbortError, …)
+    // must not leak into the error-code space the Rust host maps by value.
+    if (e instanceof Error && (ERROR_CODES as readonly string[]).includes(e.name)) {
       return errEnvelope(id, sidecarError(e.name, e.message));
     }
-    const message = e instanceof Error ? e.message : String(e);
-    // Prefer EXPORT_FAILED for export-looking messages; otherwise RENDER_FAILED.
-    const code = /export|browser|pdf|html/i.test(message) ? "EXPORT_FAILED" : "RENDER_FAILED";
+    const message = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+    // Fallback code chosen by request class, never by message text — a
+    // render error whose message merely contains "html" is not an export
+    // failure.
+    const code = EXPORT_METHODS.has(request.method) ? "EXPORT_FAILED" : "RENDER_FAILED";
     return errEnvelope(id, sidecarError(code, message));
   }
 }

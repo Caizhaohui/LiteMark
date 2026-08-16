@@ -66,6 +66,19 @@ pub async fn restore_recovery_snapshot(
     // If there is an original path, remember it so Save writes back there.
     // (We set it via save_as semantics lazily; for M1 we leave file_path=None
     //  and let the user explicitly Save / Save As, which is the safer default.)
+    //
+    // Re-persist the restored content under the NEW session's identity BEFORE
+    // deleting the source snapshot: the restored text lives only in RAM until
+    // the next edit (which is what triggers snapshot writes), so deleting the
+    // source first would lose everything on a crash inside that window.
+    if let Some(snap) = state.snapshot_for_recovery(&id).await {
+        let mut fresh = crate::recovery::entry_from_snapshot(snap);
+        fresh.original_path = entry.original_path.clone();
+        // Forced: this write must not be skipped by the snapshot throttle.
+        if let Err(e) = crate::recovery::write_snapshot_forced(&fresh) {
+            log::warn!("[recovery] could not re-persist restored snapshot: {e}");
+        }
+    }
     delete_snapshot_cmd(recovery_key.clone()).await?;
     Ok(id)
 }

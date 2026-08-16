@@ -53,7 +53,11 @@ fn resolve_pandoc() -> Option<PathBuf> {
 }
 
 fn which_pandoc() -> Option<PathBuf> {
-    let name = if cfg!(windows) { "pandoc.exe" } else { "pandoc" };
+    let name = if cfg!(windows) {
+        "pandoc.exe"
+    } else {
+        "pandoc"
+    };
     if let Ok(path_var) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join(name);
@@ -178,17 +182,17 @@ pub async fn export_with_pandoc(
         }
     };
 
-    let session = sessions.get(&params.session_id).await.map_err(command_err)?;
+    let session = sessions
+        .get(&params.session_id)
+        .await
+        .map_err(command_err)?;
     let markdown = params.markdown.unwrap_or_else(|| session.content.clone());
 
     let output = authorize_pandoc_output(&params.output_path, ext, session.file_path.as_deref())
         .map_err(command_err)?;
 
     // Write markdown to a temp input — never overwrite source.
-    let tmp = std::env::temp_dir().join(format!(
-        "litemark-pandoc-{}.md",
-        uuid::Uuid::new_v4()
-    ));
+    let tmp = std::env::temp_dir().join(format!("litemark-pandoc-{}.md", uuid::Uuid::new_v4()));
     tokio::fs::write(&tmp, markdown.as_bytes())
         .await
         .map_err(|e| {
@@ -232,13 +236,16 @@ pub async fn export_with_pandoc(
 
     if !output_proc.status.success() {
         let stderr = String::from_utf8_lossy(&output_proc.stderr);
-        return Err(command_err(SidecarError::new(
-            ErrorCode::ExportFailed,
-            format!("pandoc failed: {}", stderr.trim()),
-        ).with_details(serde_json::json!({
-            "args": args,
-            "status": output_proc.status.code(),
-        }))));
+        return Err(command_err(
+            SidecarError::new(
+                ErrorCode::ExportFailed,
+                format!("pandoc failed: {}", stderr.trim()),
+            )
+            .with_details(serde_json::json!({
+                "args": args,
+                "status": output_proc.status.code(),
+            })),
+        ));
     }
 
     let meta = tokio::fs::metadata(&output).await.map_err(|e| {

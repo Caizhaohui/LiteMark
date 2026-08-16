@@ -82,7 +82,10 @@ pub async fn render_markdown(
     sidecar: State<'_, SidecarManager>,
     params: RenderMarkdownParams,
 ) -> CommandResult<RenderMarkdownResult> {
-    let session = sessions.get(&params.session_id).await.map_err(command_err)?;
+    let session = sessions
+        .get(&params.session_id)
+        .await
+        .map_err(command_err)?;
     let logical = session
         .file_path
         .as_ref()
@@ -125,10 +128,7 @@ pub async fn render_markdown(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let render_ms = result
-        .get("renderMs")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
+    let render_ms = result.get("renderMs").and_then(|v| v.as_u64()).unwrap_or(0);
     let toc = parse_toc(result.get("toc"));
     let diagnostics = parse_diagnostics(result.get("diagnostics"));
 
@@ -150,7 +150,12 @@ pub async fn release_render_session(
     let params = json!({ "sessionId": session_id });
     match sidecar.request("closeSession", params).await {
         Ok(_) => Ok(()),
-        Err(e) if matches!(e.code, ErrorCode::SidecarCrashed | ErrorCode::SidecarStartFailed) => {
+        Err(e)
+            if matches!(
+                e.code,
+                ErrorCode::SidecarCrashed | ErrorCode::SidecarStartFailed
+            ) =>
+        {
             // Sidecar not running — nothing to release.
             Ok(())
         }
@@ -233,10 +238,7 @@ fn parse_diagnostics(value: Option<&serde_json::Value>) -> Vec<DiagnosticWire> {
                     .unwrap_or("RENDER")
                     .to_string(),
                 message: item.get("message")?.as_str()?.to_string(),
-                line: item
-                    .get("line")
-                    .and_then(|v| v.as_u64())
-                    .map(|n| n as u32),
+                line: item.get("line").and_then(|v| v.as_u64()).map(|n| n as u32),
             })
         })
         .collect()
@@ -276,20 +278,12 @@ pub fn open_url_safe(url: &str) -> Result<(), SidecarError> {
 fn open_with_os(url: &str) -> Result<(), SidecarError> {
     #[cfg(windows)]
     {
-        // `cmd /C start "" <url>` — empty title argument required by `start`.
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .map_err(|e| {
-                SidecarError::new(
-                    ErrorCode::UntrustedOperationBlocked,
-                    format!("failed to open URL: {e}"),
-                )
-            })?;
-        return Ok(());
+        shell_open::open(url).then_some(()).ok_or_else(|| {
+            SidecarError::new(
+                ErrorCode::UntrustedOperationBlocked,
+                format!("failed to open URL: {url}"),
+            )
+        })
     }
     #[cfg(not(windows))]
     {
@@ -308,6 +302,54 @@ fn open_with_os(url: &str) -> Result<(), SidecarError> {
                 )
             })?;
         Ok(())
+    }
+}
+
+/// Open a URL/filename via the shell's registered handler (ShellExecuteW).
+///
+/// This deliberately avoids `cmd /C start`: cmd.exe treats `&`, `|`, `^` and
+/// `%VAR%` in arguments as metacharacters, so a crafted URL such as
+/// `https://example.com/&calc.exe` that passes the scheme check would still
+/// execute arbitrary commands. ShellExecuteW receives the URL as a single
+/// string parameter with no shell parsing in between.
+#[cfg(windows)]
+mod shell_open {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            operation: *const u16,
+            file: *const u16,
+            parameters: *const u16,
+            directory: *const u16,
+            showcmd: i32,
+        ) -> isize;
+    }
+
+    const SW_SHOWNORMAL: i32 = 1;
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    /// Returns true when the shell accepted the request (> 32 on success).
+    pub fn open(url: &str) -> bool {
+        let verb = to_wide("open");
+        let file = to_wide(url);
+        let result = unsafe {
+            ShellExecuteW(
+                0,
+                verb.as_ptr(),
+                file.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        result > 32
     }
 }
 
@@ -460,6 +502,19 @@ pub fn authorize_asset_path(doc_path: &Path, href: &str) -> Result<PathBuf, Side
         return Err(SidecarError::new(
             ErrorCode::FileNotFound,
             format!("asset not found: {}", normalized.display()),
+        ));
+    }
+
+    // Authoritative check: resolve symlinks/junctions on both sides. A lexical
+    // match is not sufficient — the document directory may contain a link
+    // whose target lies outside it (git symlink, NTFS junction).
+    if !paths::is_canonicalized_inside(&normalized, &doc_root) {
+        return Err(SidecarError::new(
+            ErrorCode::PathNotAuthorized,
+            format!(
+                "asset path resolves outside the document directory: {}",
+                normalized.display()
+            ),
         ));
     }
 

@@ -8,7 +8,7 @@
 
 import puppeteer, { type Browser } from "puppeteer-core";
 import { spawn, type ChildProcess } from "node:child_process";
-import { getNotebook, resolveLogicalFilePath, SAFE_DEFAULTS } from "./notebook-pool.js";
+import { getNotebook, parseSafeInput, resolveLogicalFilePath, SAFE_DEFAULTS } from "./notebook-pool.js";
 import { findBrowserPath } from "../security/browser-probe.js";
 import { emitExportProgress } from "../events.js";
 import { beginJob, endJob, onJobCleanup, throwIfCancelled } from "../jobs.js";
@@ -184,7 +184,7 @@ export async function exportPdf(opts: ExportPdfOptions): Promise<ExportPdfResult
     const logicalFilePath = resolveLogicalFilePath(notebookPath, opts.logicalFilePath);
     const engine = notebook.getNoteMarkdownEngine(logicalFilePath);
 
-    const parsed = await engine.parseMD(opts.markdown, {
+    const parsed = await engine.parseMD(parseSafeInput(opts.markdown), {
       isForPreview: false,
       useRelativeFilePath: false,
       hideFrontMatter: false,

@@ -35,6 +35,13 @@ export interface RenderMarkdownTextResult {
 export async function renderMarkdownText(
   opts: RenderMarkdownTextOptions,
 ): Promise<RenderMarkdownTextResult> {
+  // Guard: crossnote's parseMD falls back to reading the file at
+  // logicalFilePath when the input string is empty. An emptied-out editor
+  // must render as an empty document — never as the (possibly stale) content
+  // last saved on disk.
+  if (opts.markdown.length === 0) {
+    return { html: "", toc: [] };
+  }
   const { notebook, notebookPath } = await getNotebook(opts.notebookPath, opts.options);
   const logicalFilePath = resolveLogicalFilePath(notebookPath, opts.logicalFilePath);
   const engine = notebook.getNoteMarkdownEngine(logicalFilePath);

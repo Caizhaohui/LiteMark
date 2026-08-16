@@ -76,6 +76,18 @@ export async function cancelJob(jobId: string): Promise<boolean> {
   return true;
 }
 
+/**
+ * Mark every active job cancelled and run its cleanups (kill browser child,
+ * remove temp profile dirs). Called on process shutdown so exiting the sidecar
+ * mid-export does not leak Chrome processes or `litemark-pdf-*` directories.
+ */
+export async function cancelAllJobs(): Promise<void> {
+  for (const jobId of [...jobs.keys()]) {
+    await cancelJob(jobId);
+  }
+  jobs.clear();
+}
+
 /** Run cleanups and drop the job record after success or failure. */
 export async function endJob(jobId: string | undefined | null): Promise<void> {
   if (!jobId) return;

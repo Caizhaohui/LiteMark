@@ -223,84 +223,81 @@ export function useDocumentStore() {
     }
   }, [openPath]);
 
+  /** Save a specific session under a new path (Save As). */
+  const saveSessionAs = useCallback(
+    async (sessionId: string): Promise<boolean> => {
+      dispatch({ type: "busy", busy: true });
+      try {
+        const name = state.sessions.find((s) => s.id === sessionId)?.displayName ?? "Untitled";
+        const path = await cmd.showSaveDialog(`${name}.md`);
+        if (!path) return false;
+        await cmd.saveAsDocument(sessionId, path);
+        await refresh({ fetchActive: true });
+        return true;
+      } catch (e) {
+        const err = cmd.toCoreError(e);
+        dispatch({
+          type: "notice",
+          notice: { id: ++noticeCounter, level: "error", message: err.message, code: err.code },
+        });
+        return false;
+      } finally {
+        dispatch({ type: "busy", busy: false });
+      }
+    },
+    [refresh, state.sessions],
+  );
+
+  /** Save a specific session (any tab, not only the active one) to its path. */
+  const saveSession = useCallback(
+    async (sessionId: string): Promise<boolean> => {
+      dispatch({ type: "busy", busy: true });
+      try {
+        // Only the active tab can have unflushed local edits; background
+        // tabs are fully in sync with the Rust-side session already.
+        if (sessionId === activeIdRef.current) {
+          if (editTimer.current) {
+            clearTimeout(editTimer.current);
+            editTimer.current = null;
+          }
+          if (lastSentContent.current !== state.activeContent) {
+            await flushEdit(sessionId, state.activeContent);
+          }
+        }
+        await cmd.saveDocument(sessionId);
+        await refresh({ fetchActive: true });
+        return true;
+      } catch (e) {
+        const err = cmd.toCoreError(e);
+        if (err.code === "PATH_NOT_AUTHORIZED") {
+          // No file path yet → fall through to Save As.
+          return await saveSessionAs(sessionId);
+        }
+        dispatch({
+          type: "notice",
+          notice: { id: ++noticeCounter, level: "error", message: err.message, code: err.code },
+        });
+        return false;
+      } finally {
+        dispatch({ type: "busy", busy: false });
+      }
+    },
+    [flushEdit, refresh, saveSessionAs, state.activeContent],
+  );
+
   /** Save the active document to its current path. */
   const saveActive = useCallback(async (): Promise<boolean> => {
     const id = activeIdRef.current;
     if (!id) return false;
-    dispatch({ type: "busy", busy: true });
-    try {
-      // Flush any pending edit before saving.
-      if (editTimer.current) {
-        clearTimeout(editTimer.current);
-        editTimer.current = null;
-      }
-      if (lastSentContent.current !== state.activeContent) {
-        await flushEdit(id, state.activeContent);
-      }
-      await cmd.saveDocument(id);
-      await refresh({ fetchActive: true });
-      return true;
-    } catch (e) {
-      const err = cmd.toCoreError(e);
-      if (err.code === "PATH_NOT_AUTHORIZED") {
-        // No file path yet → fall through to Save As.
-        return await saveActiveAs();
-      }
-      dispatch({
-        type: "notice",
-        notice: { id: ++noticeCounter, level: "error", message: err.message, code: err.code },
-      });
-      return false;
-    } finally {
-      dispatch({ type: "busy", busy: false });
-    }
-  }, [flushEdit, refresh, state.activeContent]);
+    return saveSession(id);
+  }, [saveSession]);
 
   /** Save the active document under a new path (Save As). */
   const saveActiveAs = useCallback(async (): Promise<boolean> => {
     const id = activeIdRef.current;
     if (!id) return false;
-    dispatch({ type: "busy", busy: true });
-    try {
-      const name = state.sessions.find((s) => s.id === id)?.displayName ?? "Untitled.md";
-      const path = await cmd.showSaveDialog(`${name}.md`);
-      if (!path) return false;
-      await cmd.saveAsDocument(id, path);
-      await refresh({ fetchActive: true });
-      return true;
-    } catch (e) {
-      const err = cmd.toCoreError(e);
-      dispatch({
-        type: "notice",
-        notice: { id: ++noticeCounter, level: "error", message: err.message, code: err.code },
-      });
-      return false;
-    } finally {
-      dispatch({ type: "busy", busy: false });
-    }
-  }, [refresh, state.sessions]);
-
-  /** Request to close a tab. If dirty, surface a confirmation prompt. */
-  const requestClose = useCallback(
-    async (sessionId: string) => {
-      // Flush pending edits so dirty is accurate.
-      const id = activeIdRef.current;
-      if (id === sessionId && editTimer.current) {
-        clearTimeout(editTimer.current);
-        editTimer.current = null;
-        if (lastSentContent.current !== state.activeContent) {
-          await flushEdit(id, state.activeContent);
-        }
-      }
-      const dirty = state.sessions.find((s) => s.id === sessionId)?.dirty ?? false;
-      if (dirty) {
-        dispatch({ type: "pendingClose", pending: { sessionId } });
-      } else {
-        await confirmClose(sessionId, "discard");
-      }
-    },
-    [flushEdit, state.activeContent, state.sessions],
-  );
+    return saveSessionAs(id);
+  }, [saveSessionAs]);
 
   /** Resolve a pending-close confirmation. */
   const confirmClose = useCallback(
@@ -308,11 +305,17 @@ export function useDocumentStore() {
       dispatch({ type: "pendingClose", pending: null });
       if (choice === "cancel") return;
       if (choice === "save") {
-        const ok = await saveActive();
+        // Save the session being closed — not the active tab (they differ
+        // when closing a dirty background tab).
+        const ok = await saveSession(sessionId);
         if (!ok) return; // save failed or cancelled — keep the tab
       }
       try {
         await cmd.closeDocument(sessionId);
+        // Release the sidecar render session (crossnote engine caches) for
+        // this tab so opening/closing documents does not accumulate them.
+        // Best-effort: an unknown session or a stopped sidecar is fine.
+        void cmd.releaseRenderSession(sessionId).catch(() => {});
         await refresh({ fetchActive: true });
       } catch (e) {
         const err = cmd.toCoreError(e);
@@ -322,17 +325,58 @@ export function useDocumentStore() {
         });
       }
     },
-    [refresh, saveActive],
+    [refresh, saveSession],
+  );
+
+  /** Request to close a tab. If dirty, surface a confirmation prompt. */
+  const requestClose = useCallback(
+    async (sessionId: string) => {
+      // Flush pending edits so dirty is accurate. Also flush when the debounce
+      // timer is gone but content was never delivered (a failed flush must not
+      // silently drop edits on close).
+      const id = activeIdRef.current;
+      if (
+        id === sessionId &&
+        (editTimer.current || lastSentContent.current !== state.activeContent)
+      ) {
+        if (editTimer.current) {
+          clearTimeout(editTimer.current);
+          editTimer.current = null;
+        }
+        if (lastSentContent.current !== state.activeContent) {
+          await flushEdit(id, state.activeContent);
+        }
+      }
+      // The closure's `state.sessions` predates the flush above (it is a
+      // render-time snapshot); re-read from Rust so the dirty check cannot
+      // miss an edit that was still inside the debounce window.
+      const sessions = await cmd.listDocuments().catch(() => state.sessions);
+      const dirty = sessions.find((s) => s.id === sessionId)?.dirty ?? false;
+      if (dirty) {
+        dispatch({ type: "pendingClose", pending: { sessionId } });
+      } else {
+        await confirmClose(sessionId, "discard");
+      }
+    },
+    [confirmClose, flushEdit, state.activeContent, state.sessions],
   );
 
   /** Activate a tab. */
   const activate = useCallback(
     async (sessionId: string) => {
-      // Flush the outgoing tab's pending edit first.
+      // Flush the outgoing tab's pending edit first. Gate on undelivered
+      // content, not just the debounce timer: a previously failed flush
+      // leaves no timer but the edit still needs to reach Rust.
       const prev = activeIdRef.current;
-      if (prev && prev !== sessionId && editTimer.current) {
-        clearTimeout(editTimer.current);
-        editTimer.current = null;
+      if (
+        prev &&
+        prev !== sessionId &&
+        (editTimer.current || lastSentContent.current !== state.activeContent)
+      ) {
+        if (editTimer.current) {
+          clearTimeout(editTimer.current);
+          editTimer.current = null;
+        }
         if (lastSentContent.current !== state.activeContent) {
           await flushEdit(prev, state.activeContent);
         }
@@ -356,6 +400,7 @@ export function useDocumentStore() {
       const path = session?.filePath ?? null;
       if (!path) return;
       await cmd.closeDocument(pending.sessionId);
+      void cmd.releaseRenderSession(pending.sessionId).catch(() => {});
       await openPath(path);
     },
     [openPath, state.pendingExternal, state.sessions],

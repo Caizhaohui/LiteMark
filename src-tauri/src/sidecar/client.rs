@@ -45,13 +45,15 @@ struct SidecarInner {
 }
 
 /// The running sidecar. The stdin writer is held behind a mutex so requests can
-/// write lines; stdout is drained by a background task; a watcher marks the
-/// client crashed on child exit.
+/// write lines; stdout is drained by a background task; the stdout reader
+/// marks the client crashed when the pipe closes (process exit).
 pub struct Sidecar {
     stdin: Arc<Mutex<tokio::process::ChildStdin>>,
     inner: Arc<Mutex<SidecarInner>>,
-    /// Owned so that `kill_on_drop` fires when the Sidecar is dropped.
-    _child: Option<Child>,
+    /// Child handle kept HERE — not moved into a detached watcher task — so
+    /// that dropping the Sidecar actually fires `kill_on_drop`, and so a hung
+    /// process can be terminated explicitly via [`Sidecar::kill`].
+    child: Arc<Mutex<Child>>,
     /// Notified when the sidecar process exits. Held for future use by a crash
     /// recovery watcher on the Tauri event bus (M1+); read here only indirectly.
     #[allow(dead_code)]
@@ -210,6 +212,16 @@ impl Sidecar {
             SidecarError::new(ErrorCode::SidecarStartFailed, format!("spawn node: {e}"))
         })?;
 
+        // OS-level guarantee that the sidecar (and anything it spawns, e.g.
+        // Chrome for PDF export) cannot outlive this app — even on crash or
+        // std::process::exit paths where kill_on_drop never runs.
+        #[cfg(windows)]
+        if let Some(pid) = child.id() {
+            if !kill_job::assign_child_to_kill_job(pid) {
+                log::warn!("[sidecar] could not assign child to kill-on-close job (pid {pid})");
+            }
+        }
+
         let stdin = child
             .stdin
             .take()
@@ -266,21 +278,14 @@ impl Sidecar {
             stdout_exit.notify_waiters();
         });
 
-        // process exit watcher.
-        let exit_inner = inner.clone();
-        let exit_notify2 = exit_notify.clone();
-        tokio::spawn(async move {
-            match child.wait().await {
-                Ok(status) => mark_crashed(&exit_inner, format!("exit: {status}")).await,
-                Err(e) => mark_crashed(&exit_inner, format!("wait error: {e}")).await,
-            }
-            exit_notify2.notify_waiters();
-        });
-
+        // The child handle stays owned by the Sidecar struct (kill_on_drop +
+        // explicit kill). Process exit is detected by the stdout reader above
+        // (pipe EOF → mark_crashed), so no detached child.wait() watcher is
+        // needed — moving the Child into one would defeat kill_on_drop.
         Ok(Self {
             stdin: Arc::new(Mutex::new(stdin)),
             inner,
-            _child: None, // moved into the watcher above; kill_on_drop honored via the moved child
+            child: Arc::new(Mutex::new(child)),
             exit_notify,
         })
     }
@@ -370,9 +375,18 @@ impl Sidecar {
         }
     }
 
-    /// Clean shutdown: best-effort `shutdown` method then rely on kill_on_drop.
+    /// Clean shutdown: best-effort `shutdown` request, letting the Node side
+    /// flush its stdout and clean up child processes. Call [`Sidecar::kill`]
+    /// afterwards if the process must be gone regardless.
     pub async fn shutdown(&self) {
         let _ = self.request("shutdown", serde_json::json!({})).await;
+    }
+
+    /// Hard-terminate the child process. Safe to call on an already-exited
+    /// process; also fires automatically on drop via `kill_on_drop`.
+    pub async fn kill(&self) {
+        let mut guard = self.child.lock().await;
+        let _ = guard.kill().await;
     }
 }
 
@@ -460,6 +474,101 @@ fn forward_sidecar_event(app: &AppHandle, event: &str, payload: Value) {
         }
         other => {
             log::debug!("[sidecar event] {other}: {payload}");
+        }
+    }
+}
+
+/// Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: the job
+/// handle is held by this process and never closed, so when the LiteMark
+/// process terminates for ANY reason (normal exit, panic, crash, task kill)
+/// the kernel terminates every process in the job — the sidecar and any
+/// grandchildren (Chrome) it spawned. This is the only reliable orphan-proof
+/// mechanism on Windows; `kill_on_drop` requires the async runtime to run
+/// destructors, which crash paths do not guarantee.
+#[cfg(windows)]
+mod kill_job {
+    use core::ffi::c_void;
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+
+    #[repr(C)]
+    struct IoCounters {
+        _read_ops: u64,
+        _write_ops: u64,
+        _other_ops: u64,
+        _read_bytes: u64,
+        _write_bytes: u64,
+        _other_bytes: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        _per_process_user_time_limit: i64,
+        _per_job_user_time_limit: i64,
+        limit_flags: u32,
+        _minimum_working_set_size: usize,
+        _maximum_working_set_size: usize,
+        _active_process_limit: u32,
+        _affinity: usize,
+        _priority_class: u32,
+        _scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic: JobObjectBasicLimitInformation,
+        _io: IoCounters,
+        _process_memory_limit: usize,
+        _job_memory_limit: usize,
+        _peak_process_memory_used: usize,
+        _peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> *mut c_void;
+        fn SetInformationJobObject(
+            job: *mut c_void,
+            class: i32,
+            info: *mut c_void,
+            len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+        fn OpenProcess(access: u32, inherit: i32, pid: usize) -> *mut c_void;
+        fn CloseHandle(handle: *mut c_void) -> i32;
+    }
+
+    /// Assign `pid` to a kill-on-close job. The job handle is intentionally
+    /// leaked (never closed while the app lives).
+    pub fn assign_child_to_kill_job(pid: u32) -> bool {
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null_mut(), std::ptr::null());
+            if job.is_null() {
+                return false;
+            }
+            let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+            info.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            if SetInformationJobObject(
+                job,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                &mut info as *mut _ as *mut c_void,
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            ) == 0
+            {
+                CloseHandle(job);
+                return false;
+            }
+            let process = OpenProcess(PROCESS_TERMINATE | PROCESS_SET_QUOTA, 0, pid as usize);
+            if process.is_null() {
+                CloseHandle(job);
+                return false;
+            }
+            let assigned = AssignProcessToJobObject(job, process) != 0;
+            CloseHandle(process);
+            assigned
         }
     }
 }

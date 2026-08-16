@@ -5,7 +5,6 @@ use crate::files::settings::AppSettings;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsWire {
@@ -87,17 +86,38 @@ pub async fn is_path_trusted(path: String) -> CommandResult<bool> {
     Ok(s.is_trusted(&dir.to_string_lossy()))
 }
 
-/// Read custom CSS only if the path is set and the file is under a trusted
-/// workspace or explicitly configured. Strips `<script` as defense in depth.
+/// Read custom CSS only if the path is set, the file is under a trusted
+/// workspace, and its size is sane. Strips `<script`, `javascript:` and
+/// `expression(` (whitespace-tolerant) as defense in depth.
 #[tauri::command]
 pub async fn get_custom_css() -> CommandResult<Option<String>> {
     let s = AppSettings::load();
-    let Some(path) = s.custom_css_path else {
+    let Some(path) = s.custom_css_path.clone() else {
         return Ok(None);
     };
     let p = PathBuf::from(&path);
     if !p.is_file() {
         return Ok(None);
+    }
+    // The CSS file must live inside a workspace the user explicitly trusted.
+    // Without this check a compromised webview could point custom_css_path
+    // at any readable local file and exfiltrate its contents.
+    let dir = p
+        .parent()
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| p.clone());
+    if !s.is_trusted(&dir.to_string_lossy()) {
+        return Err(command_err(SidecarError::new(
+            ErrorCode::PathNotAuthorized,
+            "custom CSS path is not inside a trusted workspace",
+        )));
+    }
+    const MAX_CUSTOM_CSS_BYTES: u64 = 2 * 1024 * 1024;
+    if std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0) > MAX_CUSTOM_CSS_BYTES {
+        return Err(command_err(SidecarError::new(
+            ErrorCode::UntrustedOperationBlocked,
+            "custom CSS file exceeds the 2 MiB size limit",
+        )));
     }
     let text = std::fs::read_to_string(&p).map_err(|e| {
         command_err(SidecarError::new(
@@ -106,9 +126,8 @@ pub async fn get_custom_css() -> CommandResult<Option<String>> {
         ))
     })?;
     // Block obvious script injection via CSS files.
-    if text.to_ascii_lowercase().contains("<script")
-        || text.to_ascii_lowercase().contains("expression(")
-        || text.to_ascii_lowercase().contains("javascript:")
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("<script") || lower.contains("javascript:") || contains_css_expression(&lower)
     {
         return Err(command_err(SidecarError::new(
             ErrorCode::UntrustedOperationBlocked,
@@ -116,6 +135,24 @@ pub async fn get_custom_css() -> CommandResult<Option<String>> {
         )));
     }
     Ok(Some(text))
+}
+
+/// Detect `expression(` allowing whitespace between the keyword and the
+/// parenthesis (`expression (` bypasses a naive `contains("expression(")`).
+fn contains_css_expression(lower: &str) -> bool {
+    const NEEDLE: &str = "expression";
+    let mut from = 0;
+    while let Some(idx) = lower[from..].find(NEEDLE) {
+        let after = &lower[from + idx + NEEDLE.len()..];
+        if after
+            .trim_start_matches([' ', '\t', '\r', '\n'])
+            .starts_with('(')
+        {
+            return true;
+        }
+        from += idx + NEEDLE.len();
+    }
+    false
 }
 
 /// Export recent stderr/log buffer to a user-chosen path is not available;
@@ -176,4 +213,3 @@ pub struct UpdateStatus {
     pub endpoint: Option<String>,
     pub message: String,
 }
-

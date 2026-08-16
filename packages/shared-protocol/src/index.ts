@@ -384,7 +384,11 @@ export function isKnownMethod(value: unknown): value is SidecarMethod {
 export function isSidecarRequest(value: unknown): value is SidecarRequest {
   if (typeof value !== "object" || value === null) return false;
   const r = value as Record<string, unknown>;
-  return typeof r.id === "string" && isKnownMethod(r.method) && typeof r.params === "object";
+  // `params` must be a plain object: `typeof null === "object"` would let a
+  // null through and crash handlers with a misleading RENDER_FAILED.
+  const paramsOk =
+    typeof r.params === "object" && r.params !== null && !Array.isArray(r.params);
+  return typeof r.id === "string" && isKnownMethod(r.method) && paramsOk;
 }
 
 /** Build a success envelope. */

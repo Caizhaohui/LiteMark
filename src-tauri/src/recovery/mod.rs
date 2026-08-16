@@ -4,5 +4,6 @@
 pub mod store;
 
 pub use store::{
-    delete_all, delete_snapshot, entry_from_snapshot, read_all, write_snapshot, RecoveryEntry,
+    delete_all, delete_snapshot, entry_from_snapshot, read_all, write_snapshot,
+    write_snapshot_forced, RecoveryEntry,
 };

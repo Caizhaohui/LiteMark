@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 const SETTINGS_FILE: &str = "settings.json";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     /// Absolute directories the user has marked trusted (persistent confirm).
@@ -30,19 +30,6 @@ pub struct AppSettings {
     /// Auto-update check endpoint placeholder (M6; empty = disabled).
     #[serde(default)]
     pub update_endpoint: Option<String>,
-}
-
-impl Default for AppSettings {
-    fn default() -> Self {
-        Self {
-            trusted_workspaces: Vec::new(),
-            pandoc_path: None,
-            custom_css_path: None,
-            enable_wiki_links: false,
-            experimental_code_execution: false,
-            update_endpoint: None,
-        }
-    }
 }
 
 impl AppSettings {
@@ -88,20 +75,21 @@ impl AppSettings {
 
     pub fn trust(&mut self, dir: String) {
         let n = normalize_dir(&dir);
-        if !self.trusted_workspaces.iter().any(|w| normalize_dir(w) == n) {
+        if !self
+            .trusted_workspaces
+            .iter()
+            .any(|w| normalize_dir(w) == n)
+        {
             self.trusted_workspaces.push(dir);
         }
     }
 
     pub fn untrust(&mut self, dir: &str) {
         let n = normalize_dir(dir);
-        self.trusted_workspaces
-            .retain(|w| normalize_dir(w) != n);
+        self.trusted_workspaces.retain(|w| normalize_dir(w) != n);
     }
 }
 
 fn normalize_dir(s: &str) -> String {
-    s.trim()
-        .trim_end_matches(['/', '\\'])
-        .to_ascii_lowercase()
+    s.trim().trim_end_matches(['/', '\\']).to_ascii_lowercase()
 }

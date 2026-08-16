@@ -8,7 +8,7 @@
 //!   Windows so paths longer than `MAX_PATH` (260) work without registry hacks.
 
 use crate::error::{ErrorCode, SidecarError};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 /// The vendor/app segments appended under LOCALAPPDATA.
 const VENDOR: &str = "LiteMark";
@@ -83,6 +83,55 @@ pub fn apply_long_prefix(absolute: &Path) -> PathBuf {
         return PathBuf::from(format!("{PREFIX}{normalized}"));
     }
     absolute.to_path_buf()
+}
+
+/// True if `path` equals or lies under `root` after resolving symlinks and
+/// junctions on BOTH sides. This is the authoritative authorization check:
+/// lexical checks reject `..` escapes, but an authorized directory may
+/// contain a link (git symlink, NTFS junction, `mklink`) whose target lies
+/// outside it. Fails closed when either path cannot be canonicalized
+/// (missing / no permission).
+///
+/// `fs::canonicalize` yields `\\?\`-prefixed verbatim paths on Windows for
+/// both sides, so the comparison stays consistent even when one side went
+/// through [`apply_long_prefix`] and the other did not.
+pub fn is_canonicalized_inside(path: &Path, root: &Path) -> bool {
+    let Ok(canon_path) = std::fs::canonicalize(path) else {
+        return false;
+    };
+    let Ok(canon_root) = std::fs::canonicalize(root) else {
+        return false;
+    };
+    is_componentwise_inside(&canon_path, &canon_root)
+}
+
+/// Case-insensitive component-prefix comparison (Windows semantics).
+fn is_componentwise_inside(path: &Path, root: &Path) -> bool {
+    let path_c = component_strings(path);
+    let root_c = component_strings(root);
+    if path_c.len() < root_c.len() {
+        return false;
+    }
+    path_c
+        .iter()
+        .zip(root_c.iter())
+        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+}
+
+fn component_strings(path: &Path) -> Vec<String> {
+    let mut out = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::Prefix(p) => out.push(p.as_os_str().to_string_lossy().into_owned()),
+            Component::RootDir => out.push(String::from("/")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Normal(s) => out.push(s.to_string_lossy().into_owned()),
+        }
+    }
+    out
 }
 
 /// Derive a display name (for tabs) from a file path: the file stem, or

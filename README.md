@@ -51,11 +51,11 @@ The webview **never** has raw filesystem access. All open/save/export/render tra
 
 ## Download
 
-**[Latest release (v2.1.0)](https://github.com/Caizhaohui/LiteMark/releases/tag/v2.1.0)**
+**[Latest release (v2.1.1)](https://github.com/Caizhaohui/LiteMark/releases/tag/v2.1.1)**
 
 | Asset | Description |
 |-------|-------------|
-| `LiteMark_2.1.0_x64-setup.exe` | Windows 10/11 x64 NSIS installer (per-user) |
+| `LiteMark_2.1.1_x64-setup.exe` | Windows 10/11 x64 NSIS installer (per-user) |
 
 ### After install
 
@@ -245,7 +245,7 @@ pnpm dev
 
 ```powershell
 pnpm tauri build
-# → src-tauri\target\release\bundle\nsis\LiteMark_2.1.0_x64-setup.exe
+# → src-tauri\target\release\bundle\nsis\LiteMark_2.1.1_x64-setup.exe
 ```
 
 ### Tests & checks
@@ -292,7 +292,38 @@ See [docs/security.md](docs/security.md) and [docs/privacy.md](docs/privacy.md).
 
 ---
 
-## Changelog (v2.1.0)
+## Changelog
+
+### v2.1.1 — stability, security & performance hardening
+
+A full-codebase review drove this bug-fix release: 25+ files across the Rust core, React UI, and Node render sidecar.
+
+**Security**
+- Open-link path no longer goes through `cmd /C start` (command-injection risk) — URLs open via `ShellExecuteW`
+- `lmlocal://` preview assets and `resolve_document_asset` now canonicalize paths: symlinks/junctions inside a document directory can no longer escape it (also fixes long-path `\\?\` mismatches)
+- Custom CSS is only read from **trusted workspaces**, with size limit and stricter forbidden-construct filtering
+- Preview sanitizer (DOMPurify): protocol-relative `//host` URLs blocked, `style` attributes scrubbed of `url()`/`expression()` vectors, SVG-namespace nodes fully covered by the attribute hook
+
+**Data safety**
+- Closing a dirty background tab with "Save" now saves *that* document (previously saved the active tab instead)
+- Unsaved edits inside the debounce window can no longer be discarded without a confirmation prompt
+- Restoring a crash snapshot re-persists it under the new session before deleting the source (no loss window); Save As cleans up the old recovery key
+- Preview results can no longer leak across tabs on fast session switches (monotonic revision)
+- Hybrid-mode roundtrip: placeholder fences are now longer than any backtick run they protect, and fence scanning follows CommonMark (longer close fences, unclosed fences, tilde info strings) — documents with `plantuml`/unknown-language fences no longer get corrupted placeholders or false mode-switch blocks
+
+**Performance & lifecycle**
+- Sidecar requests no longer serialize behind a global lock — a long PDF export cannot stall live preview
+- Crash-recovery snapshots are throttled (≥ 2 s apart) and housekeeping sorts by mtime instead of parsing every snapshot
+- The sidecar runs inside a Windows **Job Object**: node.exe and its Chrome children are reaped on any app exit, including crashes; shutdown flushes stdout and runs export cleanups first
+- Render sessions are released when tabs close; the crossnote notebook pool is bounded (LRU) with cache eviction
+
+**Fixes**
+- TOC heading levels render correctly (read from crossnote `data-level` instead of absent `<ul>` nesting)
+- Empty documents no longer make the renderer fall back to reading the last-saved file from disk
+- One manual "render now" no longer permanently disables typing debounce for every document
+- Sidecar error codes no longer leak JS error names (`TypeError` etc.) into the protocol
+
+### v2.1.0
 
 - New application icon and branding assets  
 - UI languages: English, Simplified Chinese, Traditional Chinese, Japanese  

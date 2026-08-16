@@ -1,6 +1,6 @@
 {
   "name": "@litemark/app-ui",
-  "version": "2.1.0",
+  "version": "2.1.1",
   "private": true,
   "description": "LiteMark React/TypeScript desktop UI (Vite + Tauri 2 webview).",
   "license": "SEE LICENSE IN LICENSE",

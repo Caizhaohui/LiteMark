@@ -47,15 +47,16 @@ function ensureDir(p) {
 }
 
 /** rmSync with retry: Windows Defender / Search Indexer / the esbuild service
- * briefly lock freshly written trees (observed EPERM on node_modules). */
+ * briefly lock freshly written trees (observed EPERM on node_modules; AV scans
+ * of a 150+ MB tree can hold handles for well over a minute). */
 function rmSyncRetry(p) {
-  for (let attempt = 0; attempt < 10; attempt += 1) {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
     try {
       rmSync(p, { recursive: true, force: true });
       return;
     } catch (e) {
-      if (attempt === 9) throw e;
-      const delayMs = 1000 * (attempt + 1);
+      if (attempt === 7) throw e;
+      const delayMs = Math.min(1000 * 2 ** attempt, 30000);
       console.warn(`[prepare-release] retrying removal of ${p} in ${delayMs}ms (${e.code})`);
       spawnSync(process.execPath, ["-e", `setTimeout(()=>{},${delayMs})`]);
     }
@@ -318,18 +319,21 @@ async function pruneUnreachablePackages(sidecarDir) {
   keep.add("@img/sharp-win32-x64");
   keep.add("@img/sharp-libvips-win32-x64");
 
-  // Optional try/catch requires that esbuild still traces eagerly: vm2's
-  // TypeScript support only serves executing TS code chunks, which LiteMark's
-  // safe config disables outright (enableScriptExecution: false). Dropping the
-  // 65 MB compiler is safe; the failure mode is a clear VMError from vm2.
-  const drop = new Set(["typescript"]);
+  // Optional try/catch requires that esbuild still traces eagerly:
+  // - vm2's TypeScript support only serves executing TS code chunks, which
+  //   LiteMark's safe config disables outright (enableScriptExecution: false).
+  // - qiniu is crossnote's image-CDN upload SDK, reachable only from its own
+  //   editor-UI upload API — a code path LiteMark never invokes.
+  const drop = new Set(["typescript", "qiniu"]);
   for (const pkg of drop) keep.delete(pkg);
 
   let removedCount = 0;
   let removedBytes = 0;
-  const removeIfNotKept = (scopeDir, name) => {
+  // `name` is the full package name ("@scope/pkg" or "pkg") used for the keep
+  // check; the removal path must join only the entry's own name.
+  const removeIfNotKept = (parentDir, name, pathName) => {
     if (keep.has(name)) return;
-    const target = join(scopeDir, name);
+    const target = join(parentDir, pathName);
     removedBytes += treeBytes(target);
     rmSyncRetry(target);
     removedCount += 1;
@@ -343,7 +347,7 @@ async function pruneUnreachablePackages(sidecarDir) {
     if (entry_.name.startsWith("@")) {
       const scopeDir = join(nmDir, entry_.name);
       for (const scoped of readdirSync(scopeDir)) {
-        removeIfNotKept(scopeDir, `${entry_.name}/${scoped}`);
+        removeIfNotKept(scopeDir, `${entry_.name}/${scoped}`, scoped);
       }
       try {
         rmdirSync(scopeDir);
@@ -351,7 +355,7 @@ async function pruneUnreachablePackages(sidecarDir) {
         /* scope dir still has kept packages */
       }
     } else {
-      removeIfNotKept(nmDir, entry_.name);
+      removeIfNotKept(nmDir, entry_.name, entry_.name);
     }
   }
   console.log(
@@ -364,6 +368,13 @@ async function pruneUnreachablePackages(sidecarDir) {
       process.exit(1);
     }
   }
+
+  // crossnote ships ESM and CJS twins plus TypeScript declarations; the sidecar
+  // imports crossnote through the ESM `exports` condition only, so the CJS twin
+  // and the .d.ts tree never load. `out/webview` and `out/dependencies` DO
+  // stay — crossnote fs-reads them at runtime for preview/export assets.
+  rmSyncRetry(join(nmDir, "crossnote", "out", "cjs"));
+  rmSyncRetry(join(nmDir, "crossnote", "out", "types"));
 }
 
 /** Parse "node_modules/<@scope/name>/rest" from a metafile input path. */
@@ -452,6 +463,81 @@ writeFileSync(
   join(resources, "README-SIDECAR.txt"),
   readFileSync(join(root, "scripts", "SIDECAR-BUNDLE.txt"), "utf8"),
 );
+
+// ---------------------------------------------------------------------------
+// 6. Smoke test: run the STAGED sidecar with the exact Node that ships in the
+// bundle and render a document. This catches prune overreach (runtime loads
+// static analysis cannot see) before a broken installer is ever produced.
+// ---------------------------------------------------------------------------
+const smokeNode = existsSync(join(resources, "node", "node.exe"))
+  ? join(resources, "node", "node.exe")
+  : process.execPath;
+console.log(`[prepare-release] smoke test: node=${smokeNode}`);
+const smokeOk = await smokeTestSidecar(join(sidecarDst, "index.js"), smokeNode);
+if (!smokeOk) {
+  console.error("[prepare-release] SMOKE TEST FAILED — refusing to produce a broken bundle");
+  process.exit(1);
+}
+
+/** Ping + render through the staged sidecar; resolves true on success. */
+async function smokeTestSidecar(entry, node) {
+  const { spawn } = await import("node:child_process");
+  const child = spawn(node, [entry], {
+    cwd: process.env.TEMP || process.cwd(),
+    env: { SystemRoot: process.env.SystemRoot, TEMP: process.env.TEMP, TMP: process.env.TMP },
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let out = "";
+  let stderrTail = "";
+  child.stdout.on("data", (d) => (out += d.toString()));
+  child.stderr.on("data", (d) => (stderrTail = (stderrTail + d.toString()).slice(-2000)));
+  const send = (obj) => child.stdin.write(JSON.stringify(obj) + "\n");
+  send({ id: "smoke-ping", method: "ping", params: {} });
+  send({
+    id: "smoke-render",
+    method: "render",
+    params: {
+      sessionId: "smoke",
+      markdown: "# Smoke test\n\n**bold** and $a+b$ and |t|b|\n|-|-|\n|1|2|\n",
+      revision: 1,
+      options: { mathRenderer: "KaTeX", theme: "github-light.css" },
+    },
+  });
+  const deadline = Date.now() + 60_000;
+  try {
+    while (Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 250));
+      const lines = out
+        .trim()
+        .split("\n")
+        .map((l) => {
+          try {
+            return JSON.parse(l);
+          } catch {
+            return null;
+          }
+        })
+        .filter(Boolean);
+      const pong = lines.find((l) => l.id === "smoke-ping");
+      const render = lines.find((l) => l.id === "smoke-render");
+      if (render) {
+        const ok = render.ok === true && /<h1/.test(render.result?.html ?? "");
+        if (!ok) {
+          console.error(`[prepare-release] smoke render not ok: ${JSON.stringify(render).slice(0, 300)}`);
+          return false;
+        }
+        console.log(
+          `[prepare-release] smoke test OK (ping ${pong?.ok === true}, html ${render.result.html.length} chars)`,
+        );
+        return true;
+      }
+    }
+    console.error(`[prepare-release] smoke test timed out. stderr tail:\n${stderrTail}`);
+    return false;
+  } finally {
+    child.kill();
+  }
+}
 
 console.log(`[prepare-release] resources total: ${dirSizeMb(resources)} MB`);
 console.log("[prepare-release] done");

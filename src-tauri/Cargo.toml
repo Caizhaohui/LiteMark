@@ -42,3 +42,8 @@ tempfile = "3"                # unit tests: temp dirs for atomic-save / encoding
 # `pnpm tauri build` enables it; default keeps plain `cargo build --release` safe.
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+
+[profile.release]
+# Drop DWARF/CodeView debug info from the shipped exe (keeps the symbol table,
+# so panic backtraces still resolve function names). Saves installer bytes.
+strip = "debuginfo"

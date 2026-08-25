@@ -20,7 +20,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tauri::async_runtime::Mutex;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{oneshot, Notify};
@@ -60,15 +60,41 @@ pub struct Sidecar {
     exit_notify: Arc<Notify>,
 }
 
+/// Strip Windows verbatim prefixes (`\\?\C:\…`, `\\?\UNC\…`). Tauri's
+/// `resource_dir()` returns verbatim paths, but Node's CJS main-module
+/// resolver (realpathSync) fails on them with a misleading EISDIR, so any
+/// path handed to the sidecar process must be plain.
+fn plain_path(p: PathBuf) -> PathBuf {
+    let s = p.as_os_str().to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest.to_string());
+    }
+    p
+}
+
 /// Where to find the sidecar entry script. Resolved from an env override first
-/// (set by `pnpm tauri dev` / CI), then next to the executable (release bundle
-/// resources), then a repo-relative path for development. No hardcoded absolute
-/// developer paths.
-fn resolve_sidecar_entry() -> Result<PathBuf, SidecarError> {
+/// (set by `pnpm tauri dev` / CI), then the Tauri resource directory (release
+/// bundle layout `resources/sidecar/index.js` next to the exe), then exe/cwd
+/// relative fallbacks for development. No hardcoded absolute developer paths.
+fn resolve_sidecar_entry(app: Option<&AppHandle>) -> Result<PathBuf, SidecarError> {
     if let Ok(p) = std::env::var("LITEMARK_SIDECAR_ENTRY") {
         let path = PathBuf::from(p);
         if path.exists() {
             return Ok(path);
+        }
+    }
+    // Release layout via the Tauri resource dir (canonical install location).
+    if let Some(app) = app {
+        if let Ok(dir) = app.path().resource_dir() {
+            for rel in ["sidecar/index.js", "resources/sidecar/index.js"] {
+                let candidate = dir.join(rel);
+                if candidate.exists() {
+                    return Ok(plain_path(candidate));
+                }
+            }
         }
     }
     // Release layout: <resource>/sidecar/index.js next to the exe or in resources.
@@ -112,11 +138,20 @@ fn resolve_sidecar_entry() -> Result<PathBuf, SidecarError> {
 }
 
 /// Resolve the `node` executable. Honors an env override, then a portable Node
-/// shipped next to the app (so end users need not install Node.js), then PATH.
-fn resolve_node() -> String {
+/// shipped with the app (resources/node/node.exe — bundled by default since
+/// v2.1.2 so end users need not install Node.js), then PATH.
+fn resolve_node(app: Option<&AppHandle>) -> String {
     if let Ok(p) = std::env::var("LITEMARK_NODE") {
         if Path::new(&p).exists() || p == "node" {
             return p;
+        }
+    }
+    if let Some(app) = app {
+        if let Ok(dir) = app.path().resource_dir() {
+            let candidate = dir.join("node").join("node.exe");
+            if candidate.exists() {
+                return plain_path(candidate).to_string_lossy().into_owned();
+            }
         }
     }
     if let Ok(exe) = std::env::current_exe() {
@@ -179,8 +214,8 @@ impl Sidecar {
 
     /// Spawn with optional AppHandle for forwarding protocol events to the UI.
     pub async fn spawn_with_events(app: Option<AppHandle>) -> Result<Self, SidecarError> {
-        let entry = resolve_sidecar_entry()?;
-        let node = resolve_node();
+        let entry = resolve_sidecar_entry(app.as_ref())?;
+        let node = resolve_node(app.as_ref());
         Self::spawn_with(&node, &entry, app).await
     }
 
@@ -190,6 +225,7 @@ impl Sidecar {
         entry: &Path,
         app: Option<AppHandle>,
     ) -> Result<Self, SidecarError> {
+        log::info!("[sidecar] spawning node={node} entry={}", entry.display());
         let mut command = Command::new(node);
         command
             .arg(entry)
@@ -209,7 +245,14 @@ impl Sidecar {
         }
 
         let mut child = command.spawn().map_err(|e| {
-            SidecarError::new(ErrorCode::SidecarStartFailed, format!("spawn node: {e}"))
+            // A bare "program not found" is opaque to end users; point at the
+            // two real causes (no system Node + no bundled runtime).
+            let hint = if node == "node" {
+                " — Node.js not found on PATH and no bundled resources/node/node.exe. Install Node.js or use an installer built with the bundled runtime."
+            } else {
+                ""
+            };
+            SidecarError::new(ErrorCode::SidecarStartFailed, format!("spawn node: {e}{hint}"))
         })?;
 
         // OS-level guarantee that the sidecar (and anything it spawns, e.g.

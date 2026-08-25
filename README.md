@@ -51,11 +51,11 @@ The webview **never** has raw filesystem access. All open/save/export/render tra
 
 ## Download
 
-**[Latest release (v2.1.1)](https://github.com/Caizhaohui/LiteMark/releases/tag/v2.1.1)**
+**[Latest release (v2.1.2)](https://github.com/Caizhaohui/LiteMark/releases/tag/v2.1.2)**
 
 | Asset | Description |
 |-------|-------------|
-| `LiteMark_2.1.1_x64-setup.exe` | Windows 10/11 x64 NSIS installer (per-user) |
+| `LiteMark_2.1.2_x64-setup.exe` | Windows 10/11 x64 NSIS installer (per-user), self-contained render runtime |
 
 ### After install
 
@@ -66,14 +66,15 @@ The webview **never** has raw filesystem access. All open/save/export/render tra
 
 ### Runtime note (render / export)
 
-Preview and export use a **Node.js** process hosting crossnote. For development builds you can point at a local sidecar:
+The installer ships everything preview needs: a portable **Node.js** runtime plus the sidecar's production `node_modules` (crossnote, …) under `resources\`. No system Node.js is required on the end-user machine. Set `LITEMARK_BUNDLE_NODE=0` before `pnpm tauri build` to opt out (then the target machine needs Node.js on PATH).
+
+For development builds you can point at a local sidecar:
 
 ```text
 LITEMARK_NODE=C:\Path\To\node.exe
 LITEMARK_SIDECAR_ENTRY=E:\path\to\LiteMark\packages\render-sidecar\dist\index.js
 ```
 
-A fully self-contained Node bundle is tracked as follow-up work (`scripts/SIDECAR-BUNDLE.txt`).  
 PDF export needs **Microsoft Edge** or **Google Chrome** installed (or a configured browser path).
 
 ---
@@ -245,7 +246,7 @@ pnpm dev
 
 ```powershell
 pnpm tauri build
-# → src-tauri\target\release\bundle\nsis\LiteMark_2.1.1_x64-setup.exe
+# → src-tauri\target\release\bundle\nsis\LiteMark_2.1.2_x64-setup.exe
 ```
 
 ### Tests & checks
@@ -293,6 +294,17 @@ See [docs/security.md](docs/security.md) and [docs/privacy.md](docs/privacy.md).
 ---
 
 ## Changelog
+
+### v2.1.2 — fix broken Markdown preview in installed builds
+
+The v2.1.1 (and earlier) NSIS installers shipped only the compiled sidecar JS — not the Node.js runtime and not the sidecar's `node_modules` (crossnote, puppeteer-core, …). On any machine without a LiteMark development checkout the render sidecar could not start, so **Markdown preview and HTML/PDF export were broken in every installed copy**. Preview worked only on machines that happened to have Node.js plus the repo's workspace `node_modules` on disk.
+
+- `scripts/prepare-release-resources.mjs` now produces a self-contained bundle: a portable `node.exe` (default-on, `LITEMARK_BUNDLE_NODE=0` to opt out) plus a production `node_modules` installed and pinned to the exact dependency versions the workspace tested against
+- The sidecar's `node_modules` is pruned to the packages actually reachable from the render/export code paths (esbuild metafile closure): the installer stays ~90 MB instead of shipping crossnote's unused webview-editor dependency tree (monaco-editor, mermaid, typescript, icon packs — 300+ MB)
+- `@litemark/shared-protocol` is vendored as plain JS (its workspace `main` points at TypeScript source, which only runs under the dev toolchain)
+- Tauri resource lookup: the sidecar entry and Node runtime now resolve through Tauri's canonical `resource_dir()` first (still honoring `LITEMARK_SIDECAR_ENTRY` / `LITEMARK_NODE` and the legacy exe-relative probes); verbatim `\\?\` prefixes from `resource_dir()` are stripped because Node's main-module resolver rejects them (surface error: `EISDIR … lstat 'C:'`)
+- Clearer `SidecarStartFailed` diagnostics when Node cannot be found
+- Verified: staged sidecar output is byte-identical to the development build for the render path (headings, tables, KaTeX math, Prism code highlighting, TOC)
 
 ### v2.1.1 — stability, security & performance hardening
 

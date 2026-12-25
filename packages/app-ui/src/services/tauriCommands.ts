@@ -26,6 +26,7 @@ import type {
   RecentEntry,
   RenderMarkdownParams,
   RenderMarkdownResult,
+  ResolveAssetBatchItem,
   ResolveAssetResult,
   SaveDialogOptions,
   SessionSummary,
@@ -233,13 +234,24 @@ export function openExternalUrl(url: string): Promise<void> {
 
 /**
  * Resolve a relative asset under the document directory and return a
- * `lmlocal://` URL the preview may load.
+ * custom-protocol URL the preview may load.
  */
 export function resolveDocumentAsset(
   sessionId: string,
   href: string,
 ): Promise<ResolveAssetResult> {
   return invoke<ResolveAssetResult>("resolve_document_asset", { sessionId, href });
+}
+
+/**
+ * Batch-resolve multiple local asset hrefs in a single IPC call. Individual
+ * failures are returned per item rather than rejecting the whole batch.
+ */
+export function resolveDocumentAssets(
+  sessionId: string,
+  hrefs: string[],
+): Promise<ResolveAssetBatchItem[]> {
+  return invoke<ResolveAssetBatchItem[]>("resolve_document_assets", { sessionId, hrefs });
 }
 
 // --- M3 export -------------------------------------------------------------

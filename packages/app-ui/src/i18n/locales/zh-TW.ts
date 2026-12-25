@@ -70,6 +70,10 @@ export const zhTW: DeepPartial<MessageTree> = {
     statusMs: "預覽：{ms} ms",
     largeFileMode: "預覽：大型檔案模式",
     reduced: "預覽：降級",
+    imgMissing: "找不到圖片：{src}",
+    imgUnauthorized: "圖片路徑超出目前文件目錄（可在設定中信任工作區後預覽）：{src}",
+    imgUnsaved: "請先儲存文件以預覽本機圖片：{src}",
+    imgLoadFailed: "圖片載入失敗：{src}",
   },
   status: {
     unsaved: "● 未儲存",

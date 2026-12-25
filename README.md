@@ -51,11 +51,11 @@ The webview **never** has raw filesystem access. All open/save/export/render tra
 
 ## Download
 
-**[Latest release (v2.1.2)](https://github.com/Caizhaohui/LiteMark/releases/tag/v2.1.2)**
+**[Latest release (v2.1.3)](https://github.com/Caizhaohui/LiteMark/releases/tag/v2.1.3)**
 
 | Asset | Description |
 |-------|-------------|
-| `LiteMark_2.1.2_x64-setup.exe` | Windows 10/11 x64 NSIS installer (per-user), self-contained render runtime |
+| `LiteMark_2.1.3_x64-setup.exe` | Windows 10/11 x64 NSIS installer (per-user), self-contained render runtime |
 
 ### After install
 
@@ -246,7 +246,7 @@ pnpm dev
 
 ```powershell
 pnpm tauri build
-# → src-tauri\target\release\bundle\nsis\LiteMark_2.1.2_x64-setup.exe
+# → src-tauri\target\release\bundle\nsis\LiteMark_2.1.3_x64-setup.exe
 ```
 
 ### Tests & checks
@@ -294,6 +294,17 @@ See [docs/security.md](docs/security.md) and [docs/privacy.md](docs/privacy.md).
 ---
 
 ## Changelog
+
+### v2.1.3 — fix local image preview in Markdown documents
+
+Fixes end-to-end local and embedded image rendering in the preview pane across Windows WebView2:
+
+- **Keep relative image references intact**: `renderMarkdownText` now uses `useRelativeFilePath: true` for preview so crossnote does not rewrite local images to `file:///` URLs (which DOMPurify strips before the custom-protocol rewriter runs); HTML/PDF export paths remain unaffected
+- **Windows WebView2 custom-protocol URL & decoder fix**: `build_local_asset_url` now emits `http://lmlocal.localhost/<percent-encoded-path>` on Windows (matching Tauri 2 / wry's WebView2 protocol mapping instead of `lmlocal://localhost/...`), and `decode_local_asset_path` accepts all Tauri 2 URI forms (`http(s)://lmlocal.localhost/`, `lmlocal://localhost/`, `lmlocal:///`, query/fragment stripping, Windows drive letters)
+- **URL-decoded paths & trusted workspace roots**: `authorize_asset_path` strips `?query`/`#fragment` and percent-decodes spaces, CJK characters, and `%23` before resolving; allows parent-directory shared assets (e.g. `../assets/pic.png`) when the document lies inside a trusted workspace while preserving zero-trust canonicalize symlink checks
+- **Safe raster Base64 & local absolute path handling in DOMPurify**: allows `data:image/(png|jpeg|gif|webp|bmp|avif);base64,...` exclusively on `<img>`/`<source>` (continuing to block `data:image/svg+xml`, `data:text/html`, and `data:` on links), and safely stashes `file://` / Windows drive-letter image paths for Rust authorization without ever letting `file://` into `src`
+- **Offscreen batch asset rewrite & clear fallbacks**: `PreviewPane` resolves all local images in a single batched `resolve_document_assets` IPC offscreen before mounting (no broken-image flash, race-safe cancellation, async `spawn_blocking` asset reads with 50 MiB limit and AVIF/TIFF/HEIC MIME support), and displays localized diagnostic fallback badges for missing, unauthorized, unsaved, or failed images
+- **Test coverage**: added frontend Vitest + jsdom unit tests (`sanitize.test.ts`, `preview-assets.test.ts`), expanded sidecar image-path tests, and added Rust protocol/authorization/batch tests
 
 ### v2.1.2 — fix broken Markdown preview in installed builds
 

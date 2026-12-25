@@ -76,6 +76,10 @@ export const en = {
     statusMs: "Preview: {ms} ms",
     largeFileMode: "Preview: large-file mode",
     reduced: "Preview: reduced",
+    imgMissing: "Image not found: {src}",
+    imgUnauthorized: "Image path is outside the document folder (trust workspace in Settings to allow): {src}",
+    imgUnsaved: "Save the document to preview local image: {src}",
+    imgLoadFailed: "Failed to load image: {src}",
   },
   status: {
     unsaved: "● Unsaved",

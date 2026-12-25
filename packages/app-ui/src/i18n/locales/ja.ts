@@ -77,6 +77,10 @@ export const ja: DeepPartial<MessageTree> = {
     statusMs: "プレビュー：{ms} ms",
     largeFileMode: "プレビュー：大容量ファイルモード",
     reduced: "プレビュー：簡略化",
+    imgMissing: "画像が見つかりません: {src}",
+    imgUnauthorized: "画像パスがドキュメントのフォルダ外です（設定でワークスペースを信頼すると表示できます）: {src}",
+    imgUnsaved: "ローカル画像をプレビューするにはドキュメントを保存してください: {src}",
+    imgLoadFailed: "画像の読み込みに失敗しました: {src}",
   },
   status: {
     unsaved: "● 未保存",

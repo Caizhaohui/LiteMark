@@ -77,6 +77,10 @@ export const zhCN: DeepPartial<MessageTree> = {
     statusMs: "预览：{ms} ms",
     largeFileMode: "预览：大文件模式",
     reduced: "预览：降级",
+    imgMissing: "找不到图片：{src}",
+    imgUnauthorized: "图片路径超出当前文档目录（可在设置中信任工作区后预览）：{src}",
+    imgUnsaved: "请先保存文档以预览本地图片：{src}",
+    imgLoadFailed: "图片加载失败：{src}",
   },
   status: {
     unsaved: "● 未保存",

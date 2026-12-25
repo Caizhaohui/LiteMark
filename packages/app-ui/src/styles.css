@@ -561,6 +561,37 @@ body.split-pane--dragging .preview__body {
   height: auto;
 }
 
+.preview__img--hidden {
+  display: none;
+}
+
+.preview__img-fallback {
+  display: inline-flex;
+  flex-direction: column;
+  gap: 2px;
+  max-width: 100%;
+  margin: 4px 0;
+  padding: 6px 10px;
+  background: var(--card-bg);
+  border: 1px dashed color-mix(in srgb, var(--error) 45%, var(--border));
+  border-radius: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.4;
+  word-break: break-all;
+}
+
+.preview__img-fallback-alt {
+  font-weight: 600;
+  color: var(--fg);
+}
+
+.preview__img-fallback-msg {
+  font-size: 12px;
+  color: var(--muted);
+  font-family: "Cascadia Code", "JetBrains Mono", Consolas, monospace;
+}
+
 .preview__body .katex-display {
   overflow-x: auto;
   overflow-y: hidden;

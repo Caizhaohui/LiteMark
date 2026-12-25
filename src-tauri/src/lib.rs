@@ -99,6 +99,7 @@ pub fn run() {
             render::release_render_session,
             render::open_external_url,
             render::resolve_document_asset,
+            render::resolve_document_assets,
             // M3 — export
             export::export_html,
             export::export_pdf,

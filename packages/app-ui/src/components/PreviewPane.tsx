@@ -7,9 +7,10 @@
  * the `lmlocal://` protocol.
  */
 
-import { useEffect, useRef, type MouseEvent } from "react";
+import { useEffect, useMemo, useRef, type MouseEvent } from "react";
 import type { Diagnostic, TocEntry } from "@litemark/shared-protocol";
 import { useT } from "../i18n/I18nProvider";
+import { preparePreviewFragment, type PreviewImageMessages } from "../services/previewAssets";
 import * as cmd from "../services/tauriCommands";
 
 interface PreviewPaneProps {
@@ -50,13 +51,42 @@ export function PreviewPane({
   const bodyRef = useRef<HTMLDivElement>(null);
   const applyingRemoteScroll = useRef(false);
 
-  // Inject sanitized HTML and rewrite local asset URLs.
+  const imageMessages: PreviewImageMessages = useMemo(
+    () => ({
+      imgMissing: (src) => t("preview.imgMissing", { src }),
+      imgUnauthorized: (src) => t("preview.imgUnauthorized", { src }),
+      imgUnsaved: (src) => t("preview.imgUnsaved", { src }),
+      imgLoadFailed: (src) => t("preview.imgLoadFailed", { src }),
+    }),
+    [t],
+  );
+
+  // Offscreen-rewrite local asset URLs before mounting into the live preview
+  // DOM so local images never flash broken 404 requests or race across edits.
   useEffect(() => {
     const el = bodyRef.current;
     if (!el) return;
-    el.innerHTML = html;
-    void rewriteLocalAssets(el, sessionId, filePath);
-  }, [html, sessionId, filePath]);
+    if (!html) {
+      el.replaceChildren();
+      return;
+    }
+    let cancelled = false;
+    void (async () => {
+      const fragment = await preparePreviewFragment({
+        sanitizedHtml: html,
+        sessionId,
+        filePath,
+        resolveAssets: cmd.resolveDocumentAssets,
+        messages: imageMessages,
+        isCancelled: () => cancelled,
+      });
+      if (cancelled || !fragment || bodyRef.current !== el) return;
+      el.replaceChildren(fragment);
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [html, sessionId, filePath, imageMessages]);
 
   // Scroll sync from editor.
   useEffect(() => {
@@ -115,6 +145,10 @@ export function PreviewPane({
       if (node instanceof HTMLElement) {
         node.scrollIntoView({ block: "start", behavior: "smooth" });
       }
+      return;
+    }
+
+    if (/^https?:\/\/lmlocal\.localhost\//i.test(href) || /^lmlocal:/i.test(href)) {
       return;
     }
 
@@ -226,36 +260,6 @@ export function PreviewPane({
       )}
     </div>
   );
-}
-
-async function rewriteLocalAssets(
-  root: HTMLElement,
-  sessionId: string | null,
-  filePath: string | null,
-): Promise<void> {
-  if (!sessionId || !filePath) return;
-  const nodes = root.querySelectorAll("img[src], source[src], a[href]");
-  for (const node of Array.from(nodes)) {
-    const attr = node.tagName === "A" ? "href" : "src";
-    const value = node.getAttribute(attr);
-    if (!value) continue;
-    if (
-      /^(https?:|data:|mailto:|tel:|lmlocal:|#)/i.test(value) ||
-      value.startsWith("//")
-    ) {
-      continue;
-    }
-    try {
-      const resolved = await cmd.resolveDocumentAsset(sessionId, value);
-      node.setAttribute(attr, resolved.url);
-    } catch {
-      // Leave the attribute as-is (or strip src so broken images don't hit file://).
-      if (attr === "src") {
-        node.removeAttribute("src");
-        node.setAttribute("data-missing-src", value);
-      }
-    }
-  }
 }
 
 /** CSS.escape polyfill for WebView2. */

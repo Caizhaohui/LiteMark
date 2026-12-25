@@ -1,15 +1,20 @@
-//! Custom `lmlocal://` URI scheme for authorized local preview assets (M2).
+//! Custom `lmlocal` URI scheme for authorized local preview assets (M2).
 //!
 //! Preview HTML must never use raw `file://` URLs (§8.1). Instead, image and
-//! other resource references are rewritten to `lmlocal://localhost/<path>`,
-//! and this protocol handler serves the bytes only when the path lies under
-//! an open document's parent directory.
+//! other resource references are rewritten to `http://lmlocal.localhost/<path>`
+//! (Windows WebView2) or `lmlocal://localhost/<path>` (macOS/Linux), and this
+//! protocol handler serves the bytes only when the path lies under an open
+//! document's parent directory (or a trusted workspace containing that doc).
 
-use crate::commands::render::{decode_local_asset_path, read_authorized_asset, LOCAL_ASSET_SCHEME};
+use crate::commands::render::{
+    authorized_roots_for_doc, decode_local_asset_path, is_path_inside, read_authorized_asset,
+    LOCAL_ASSET_SCHEME,
+};
 use crate::error::ErrorCode;
 use crate::files::paths;
+use crate::files::settings::AppSettings;
 use crate::session::SessionManager;
-use std::path::{Component, Path};
+use std::path::Path;
 use tauri::{
     http::{header::CONTENT_TYPE, Request, Response, StatusCode},
     AppHandle, Manager, Runtime,
@@ -41,7 +46,8 @@ async fn handle_request<R: Runtime>(
         }
     };
 
-    // Authorize against every open document's parent directory.
+    // Authorize against every open document's parent directory (and trusted
+    // workspaces containing those open documents).
     let sessions = match app.try_state::<SessionManager>() {
         Some(s) => s,
         None => {
@@ -49,7 +55,8 @@ async fn handle_request<R: Runtime>(
         }
     };
     let list = sessions.list().await;
-    if !is_authorized_for_any(&path, &list) {
+    let trusted = AppSettings::load().trusted_workspaces;
+    if !is_authorized_for_any(&path, &list, &trusted) {
         log::warn!(
             "[lmlocal] denied path outside open document dirs: {}",
             path.display()
@@ -57,22 +64,31 @@ async fn handle_request<R: Runtime>(
         return error_response(StatusCode::FORBIDDEN, "path not authorized");
     }
 
-    match read_authorized_asset(&path) {
-        Ok((bytes, mime)) => Response::builder()
+    // Offload file IO onto a blocking worker thread so large images never stall
+    // the async runtime.
+    let read_path = path.clone();
+    let read_result = tokio::task::spawn_blocking(move || read_authorized_asset(&read_path)).await;
+    match read_result {
+        Ok(Ok((bytes, mime))) => Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, mime)
             .header("Cache-Control", "no-cache")
             .header("Access-Control-Allow-Origin", "*")
             .body(bytes)
             .unwrap_or_else(|_| error_response(StatusCode::INTERNAL_SERVER_ERROR, "build failed")),
-        Err(e) => {
+        Ok(Err(e)) => {
             let status = match e.code {
                 ErrorCode::FileNotFound => StatusCode::NOT_FOUND,
                 ErrorCode::FilePermissionDenied => StatusCode::FORBIDDEN,
+                ErrorCode::UntrustedOperationBlocked => StatusCode::PAYLOAD_TOO_LARGE,
                 _ => StatusCode::INTERNAL_SERVER_ERROR,
             };
             error_response(status, &e.message)
         }
+        Err(e) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("asset read task failed: {e}"),
+        ),
     }
 }
 
@@ -80,11 +96,16 @@ fn error_response(status: StatusCode, message: &str) -> Response<Vec<u8>> {
     Response::builder()
         .status(status)
         .header(CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header("Access-Control-Allow-Origin", "*")
         .body(message.as_bytes().to_vec())
         .unwrap_or_else(|_| Response::new(Vec::new()))
 }
 
-fn is_authorized_for_any(path: &Path, sessions: &[crate::session::DocumentSession]) -> bool {
+fn is_authorized_for_any(
+    path: &Path,
+    sessions: &[crate::session::DocumentSession],
+    trusted_workspaces: &[String],
+) -> bool {
     let Ok(normalized) = paths::normalize_long_path(path) else {
         return false;
     };
@@ -92,47 +113,18 @@ fn is_authorized_for_any(path: &Path, sessions: &[crate::session::DocumentSessio
         let Some(doc) = &s.file_path else {
             continue;
         };
-        let Some(parent) = doc.parent() else {
+        let Ok(roots) = authorized_roots_for_doc(doc, trusted_workspaces) else {
             continue;
         };
-        let Ok(root) = paths::normalize_long_path(parent) else {
-            continue;
-        };
-        if path_inside(&normalized, &root)
-            // Authoritative: resolve symlinks/junctions on both sides so a
-            // link inside the document directory cannot escape it.
-            && paths::is_canonicalized_inside(&normalized, &root)
-        {
-            return true;
+        for root in &roots {
+            if is_path_inside(&normalized, root)
+                // Authoritative: resolve symlinks/junctions on both sides so a
+                // link inside the document directory cannot escape it.
+                && paths::is_canonicalized_inside(&normalized, root)
+            {
+                return true;
+            }
         }
     }
     false
-}
-
-fn path_inside(path: &Path, root: &Path) -> bool {
-    let path_c = comps(path);
-    let root_c = comps(root);
-    if path_c.len() < root_c.len() {
-        return false;
-    }
-    path_c
-        .iter()
-        .zip(root_c.iter())
-        .all(|(a, b)| a.eq_ignore_ascii_case(b))
-}
-
-fn comps(path: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    for c in path.components() {
-        match c {
-            Component::Prefix(p) => out.push(p.as_os_str().to_string_lossy().into_owned()),
-            Component::RootDir => out.push("/".into()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(s) => out.push(s.to_string_lossy().into_owned()),
-        }
-    }
-    out
 }

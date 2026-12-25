@@ -454,6 +454,7 @@ export const TAURI_COMMANDS = [
   "release_render_session",
   "open_external_url",
   "resolve_document_asset",
+  "resolve_document_assets",
   // M3 — export
   "export_html",
   "export_pdf",
@@ -612,8 +613,20 @@ export interface RenderMarkdownResult {
 export interface ResolveAssetResult {
   /** Absolute path the custom protocol may serve. */
   absolutePath: string;
-  /** Custom-protocol URL for the webview (`lmlocal://…`). */
+  /** Custom-protocol URL for the webview (`http://lmlocal.localhost/…` on Windows, `lmlocal://localhost/…` elsewhere). */
   url: string;
+}
+
+/** Single item returned by batch `resolve_document_assets`. */
+export interface ResolveAssetBatchItem {
+  /** Original href requested by the frontend. */
+  href: string;
+  /** True when the asset was authorized and found on disk. */
+  ok: boolean;
+  absolutePath?: string;
+  url?: string;
+  errorCode?: ErrorCode | string;
+  errorMessage?: string;
 }
 
 // ----------------------------------------------------------------------------

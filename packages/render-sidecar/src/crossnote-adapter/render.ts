@@ -46,12 +46,18 @@ export async function renderMarkdownText(
   const logicalFilePath = resolveLogicalFilePath(notebookPath, opts.logicalFilePath);
   const engine = notebook.getNoteMarkdownEngine(logicalFilePath);
 
-  // isForPreview:true enables preview-mode rendering. useRelativeFilePath:false
-  // keeps emitted resource references absolute/stable. hideFrontMatter:true
-  // keeps YAML out of the rendered body (it remains available via yamlConfig).
+  // isForPreview:true enables preview-mode rendering. useRelativeFilePath:true
+  // keeps image/link references RELATIVE — the preview pane rewrites them to
+  // the authorized `lmlocal://` protocol. (With false, crossnote emits
+  // absolute `file:///` URLs, which the frontend DOMPurify URI whitelist strips
+  // from src before the rewrite can happen — local images never rendered.)
+  // Exports are separate: export-html/export-pdf call parseMD with false
+  // because the self-contained HTML / Puppeteer page needs absolute URLs.
+  // hideFrontMatter:true keeps YAML out of the rendered body (it remains
+  // available via yamlConfig).
   const output = await engine.parseMD(opts.markdown, {
     isForPreview: true,
-    useRelativeFilePath: false,
+    useRelativeFilePath: true,
     hideFrontMatter: true,
   });
 

@@ -9,6 +9,7 @@
 
 use crate::error::{command_err, CommandResult, ErrorCode, SidecarError};
 use crate::files::paths;
+use crate::files::settings::AppSettings;
 use crate::session::SessionManager;
 use crate::sidecar::SidecarManager;
 use serde::{Deserialize, Serialize};
@@ -18,6 +19,9 @@ use tauri::State;
 
 /// Custom URI scheme used by the preview pane for authorized local images.
 pub const LOCAL_ASSET_SCHEME: &str = "lmlocal";
+
+/// Maximum local asset size served via `lmlocal` (50 MiB) to avoid OOM.
+pub const MAX_LOCAL_ASSET_BYTES: u64 = 50 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Wire types
@@ -66,6 +70,21 @@ pub struct RenderMarkdownResult {
 pub struct ResolveAssetResult {
     pub absolute_path: String,
     pub url: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolveAssetBatchItem {
+    pub href: String,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub absolute_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -174,9 +193,10 @@ pub async fn open_external_url(url: String) -> CommandResult<()> {
     open_url_safe(&url).map_err(command_err)
 }
 
-/// Resolve a relative or absolute asset path against the document directory.
-/// Returns an authorized absolute path + `lmlocal://` URL, or an error if the
-/// path would escape the document directory (PATH_NOT_AUTHORIZED).
+/// Resolve a relative or absolute asset path against the document directory
+/// (or a trusted workspace root containing the document). Returns an authorized
+/// absolute path + custom-protocol URL, or an error if the path escapes the
+/// authorized roots (PATH_NOT_AUTHORIZED) or does not exist (FILE_NOT_FOUND).
 #[tauri::command]
 pub async fn resolve_document_asset(
     sessions: State<'_, SessionManager>,
@@ -191,12 +211,77 @@ pub async fn resolve_document_asset(
         ))
     })?;
     let absolute = authorize_asset_path(doc_path, &href).map_err(command_err)?;
-    let abs_str = absolute.to_string_lossy().into_owned();
+    let abs_str = strip_verbatim_prefix(&absolute);
     let url = build_local_asset_url(&abs_str);
     Ok(ResolveAssetResult {
         absolute_path: abs_str,
         url,
     })
+}
+
+/// Batch-resolve multiple asset hrefs in a single IPC call. Individual failures
+/// are reported per item so one missing image does not fail valid images.
+#[tauri::command]
+pub async fn resolve_document_assets(
+    sessions: State<'_, SessionManager>,
+    session_id: String,
+    hrefs: Vec<String>,
+) -> CommandResult<Vec<ResolveAssetBatchItem>> {
+    let session = sessions.get(&session_id).await.map_err(command_err)?;
+    let Some(doc_path) = session.file_path.as_ref() else {
+        return Ok(hrefs
+            .into_iter()
+            .map(|href| ResolveAssetBatchItem {
+                href,
+                ok: false,
+                absolute_path: None,
+                url: None,
+                error_code: Some(ErrorCode::PathNotAuthorized.to_string()),
+                error_message: Some(
+                    "document has no file path; relative assets cannot be resolved for an unsaved document"
+                        .to_string(),
+                ),
+            })
+            .collect());
+    };
+
+    let trusted = AppSettings::load().trusted_workspaces;
+    Ok(resolve_asset_batch(doc_path, &hrefs, &trusted))
+}
+
+/// Pure batch-resolution helper (unit-testable without Tauri state).
+pub fn resolve_asset_batch(
+    doc_path: &Path,
+    hrefs: &[String],
+    trusted_workspaces: &[String],
+) -> Vec<ResolveAssetBatchItem> {
+    hrefs
+        .iter()
+        .map(|href| {
+            match authorize_asset_path_with_workspaces(doc_path, href, trusted_workspaces) {
+                Ok(absolute) => {
+                    let abs_str = strip_verbatim_prefix(&absolute);
+                    let url = build_local_asset_url(&abs_str);
+                    ResolveAssetBatchItem {
+                        href: href.clone(),
+                        ok: true,
+                        absolute_path: Some(abs_str),
+                        url: Some(url),
+                        error_code: None,
+                        error_message: None,
+                    }
+                }
+                Err(e) => ResolveAssetBatchItem {
+                    href: href.clone(),
+                    ok: false,
+                    absolute_path: None,
+                    url: None,
+                    error_code: Some(e.code.to_string()),
+                    error_message: Some(e.message),
+                },
+            }
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -353,25 +438,53 @@ mod shell_open {
     }
 }
 
-/// Build `lmlocal://localhost/<url-encoded-absolute-path>`.
-pub fn build_local_asset_url(absolute_path: &str) -> String {
-    format!(
-        "{LOCAL_ASSET_SCHEME}://localhost/{}",
-        urlencoding_encode(absolute_path)
-    )
+/// Strip Windows verbatim prefixes (`\\?\C:\…`, `\\?\UNC\…`) for URL/display
+/// formatting. Rust filesystem operations re-apply the prefix via
+/// `paths::normalize_long_path` when needed.
+fn strip_verbatim_prefix(path: &Path) -> String {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{rest}");
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return rest.to_string();
+    }
+    s.into_owned()
 }
 
-/// Minimal path-safe percent-encoding (encode everything except unreserved).
+/// Build the platform-appropriate custom protocol URL for an authorized local
+/// asset path.
+///
+/// In Tauri 2 (wry) on Windows WebView2, custom protocols registered via
+/// `register_asynchronous_uri_scheme_protocol("lmlocal", …)` are intercepted on
+/// `http://lmlocal.localhost/<path>` (NOT `lmlocal://localhost/<path>`).
+/// On macOS/Linux, WebKit/GTK intercepts `lmlocal://localhost/<path>`.
+pub fn build_local_asset_url(absolute_path: &str) -> String {
+    let clean = strip_verbatim_prefix(Path::new(absolute_path));
+    // Normalize backslashes to forward slashes so the URL is standards-compliant
+    // in Chromium/WebView2.
+    let forward = clean.replace('\\', "/");
+    let encoded = urlencoding_encode(&forward);
+    #[cfg(windows)]
+    {
+        format!("http://{LOCAL_ASSET_SCHEME}.localhost/{encoded}")
+    }
+    #[cfg(not(windows))]
+    {
+        format!("{LOCAL_ASSET_SCHEME}://localhost/{encoded}")
+    }
+}
+
+/// Path-safe percent-encoding (encode everything except RFC 3986 unreserved
+/// bytes and `/`). Encodes `:`, spaces, `?`, `#`, `%`, `\`, and non-ASCII
+/// UTF-8 bytes so WebView2 never misparses Windows drive letters or queries.
 fn urlencoding_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len() * 3);
     for b in s.as_bytes() {
         match *b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
                 out.push(*b as char);
             }
-            // Keep path separators readable for debugging; the protocol
-            // decoder accepts both encoded and raw forms.
-            b'/' | b'\\' | b':' => out.push(*b as char),
             _ => {
                 out.push('%');
                 out.push(nibble(b >> 4));
@@ -386,15 +499,27 @@ fn nibble(n: u8) -> char {
     char::from(if n < 10 { b'0' + n } else { b'A' + (n - 10) })
 }
 
-/// Decode a path from a `lmlocal://localhost/...` request URI.
+/// Decode a local filesystem path from a custom-protocol request URI.
+///
+/// Accepts all Tauri 2 / wry URI forms:
+/// - `http://lmlocal.localhost/C%3A/foo/bar.png` (Windows WebView2)
+/// - `https://lmlocal.localhost/C%3A/foo/bar.png` (Windows WebView2 HTTPS)
+/// - `lmlocal://localhost/C:/foo/bar.png` (macOS / Linux / legacy)
+/// - `lmlocal:///C:/foo/bar.png`
+/// - `lmlocal:C:/foo/bar.png`
 pub fn decode_local_asset_path(uri: &str) -> Result<PathBuf, SidecarError> {
-    // Accept both `lmlocal://localhost/C:/foo` and `lmlocal:///C:/foo`.
-    let stripped = uri
-        .strip_prefix(&format!("{LOCAL_ASSET_SCHEME}://localhost/"))
-        .or_else(|| uri.strip_prefix(&format!("{LOCAL_ASSET_SCHEME}:///")))
-        .or_else(|| uri.strip_prefix(&format!("{LOCAL_ASSET_SCHEME}:")))
-        .unwrap_or(uri);
-    let decoded = percent_decode(stripped);
+    // Drop any query string or fragment before decoding the path.
+    let without_query = strip_query_and_fragment(uri.trim());
+    let stripped = strip_local_asset_prefix(without_query);
+    let mut decoded = percent_decode(stripped);
+
+    // A URI path for a Windows drive letter may retain a leading `/` (e.g.
+    // `/C:/foo` or `/%43%3A/foo` after decoding). Strip it so `PathBuf` sees a
+    // proper drive prefix rather than a rooted relative path.
+    if has_leading_slash_drive_letter(&decoded) {
+        decoded.remove(0);
+    }
+
     if decoded.is_empty() {
         return Err(SidecarError::new(
             ErrorCode::PathNotAuthorized,
@@ -402,6 +527,34 @@ pub fn decode_local_asset_path(uri: &str) -> Result<PathBuf, SidecarError> {
         ));
     }
     Ok(PathBuf::from(decoded))
+}
+
+fn strip_local_asset_prefix(uri: &str) -> &str {
+    let prefixes = [
+        format!("http://{LOCAL_ASSET_SCHEME}.localhost/"),
+        format!("https://{LOCAL_ASSET_SCHEME}.localhost/"),
+        format!("{LOCAL_ASSET_SCHEME}://localhost/"),
+        format!("{LOCAL_ASSET_SCHEME}:///"),
+        format!("{LOCAL_ASSET_SCHEME}://"),
+        format!("{LOCAL_ASSET_SCHEME}:"),
+    ];
+    let lower = uri.to_ascii_lowercase();
+    for prefix in &prefixes {
+        if lower.starts_with(prefix) {
+            return &uri[prefix.len()..];
+        }
+    }
+    uri
+}
+
+fn strip_query_and_fragment(s: &str) -> &str {
+    let end = s.find(['?', '#']).unwrap_or(s.len());
+    &s[..end]
+}
+
+fn has_leading_slash_drive_letter(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 3 && bytes[0] == b'/' && bytes[1].is_ascii_alphabetic() && bytes[2] == b':'
 }
 
 fn percent_decode(s: &str) -> String {
@@ -431,9 +584,61 @@ fn from_hex(b: u8) -> Option<u8> {
     }
 }
 
+/// Compute all authorized root directories for `doc_path`:
+/// 1. Always the document's parent directory.
+/// 2. Any directory in `trusted_workspaces` that ALSO contains `doc_path`
+///    (verified via canonicalize so an untrusted document can never leverage a
+///    trusted workspace to read unrelated files).
+pub(crate) fn authorized_roots_for_doc(
+    doc_path: &Path,
+    trusted_workspaces: &[String],
+) -> Result<Vec<PathBuf>, SidecarError> {
+    let doc_parent = doc_path.parent().ok_or_else(|| {
+        SidecarError::new(
+            ErrorCode::PathNotAuthorized,
+            "document path has no parent directory",
+        )
+    })?;
+    let doc_root = paths::normalize_long_path(doc_parent)?;
+    let mut roots = vec![doc_root.clone()];
+
+    for ws in trusted_workspaces {
+        let ws_trimmed = ws.trim();
+        if ws_trimmed.is_empty() {
+            continue;
+        }
+        let ws_path = Path::new(ws_trimmed);
+        if !ws_path.is_dir() {
+            continue;
+        }
+        let Ok(ws_root) = paths::normalize_long_path(ws_path) else {
+            continue;
+        };
+        if is_path_inside(&doc_root, &ws_root)
+            && paths::is_canonicalized_inside(&doc_root, &ws_root)
+        {
+            roots.push(ws_root);
+        }
+    }
+
+    Ok(roots)
+}
+
 /// Resolve `href` against the document file and ensure the result stays under
-/// the document's parent directory (no `..` escape).
+/// the document's parent directory or a trusted workspace containing the
+/// document (no `..` or symlink escape).
 pub fn authorize_asset_path(doc_path: &Path, href: &str) -> Result<PathBuf, SidecarError> {
+    let trusted = AppSettings::load().trusted_workspaces;
+    authorize_asset_path_with_workspaces(doc_path, href, &trusted)
+}
+
+/// Same as [`authorize_asset_path`] with an explicit `trusted_workspaces` list
+/// (for batch callers and unit tests).
+pub fn authorize_asset_path_with_workspaces(
+    doc_path: &Path,
+    href: &str,
+    trusted_workspaces: &[String],
+) -> Result<PathBuf, SidecarError> {
     let href = href.trim();
     if href.is_empty() {
         return Err(SidecarError::new(
@@ -450,6 +655,7 @@ pub fn authorize_asset_path(doc_path: &Path, href: &str) -> Result<PathBuf, Side
         || lower.starts_with("mailto:")
         || lower.starts_with("tel:")
         || lower.starts_with('#')
+        || lower.starts_with("//")
     {
         return Err(SidecarError::new(
             ErrorCode::PathNotAuthorized,
@@ -457,38 +663,59 @@ pub fn authorize_asset_path(doc_path: &Path, href: &str) -> Result<PathBuf, Side
         ));
     }
 
-    let candidate = if lower.starts_with("file://") {
-        // file:///C:/path or file://localhost/C:/path
-        let rest = href
-            .trim_start_matches("file://")
-            .trim_start_matches("localhost")
-            .trim_start_matches('/');
-        // On Windows, file:///C:/foo → C:/foo after the above; file://C:/ may
-        // leave a leading slash before the drive letter.
-        let rest = rest.strip_prefix('/').unwrap_or(rest);
-        PathBuf::from(rest)
-    } else if Path::new(href).is_absolute() {
-        PathBuf::from(href)
+    // Strip `?query` and `#fragment` BEFORE percent-decoding so `%23` inside a
+    // real filename is preserved while `?v=1` / `#center` are discarded.
+    let clean_href = strip_query_and_fragment(href);
+    if clean_href.is_empty() {
+        return Err(SidecarError::new(
+            ErrorCode::PathNotAuthorized,
+            "empty asset href",
+        ));
+    }
+    let clean_lower = clean_href.to_ascii_lowercase();
+
+    let candidate = if clean_lower.starts_with("file://") {
+        // file:///C:/path, file://localhost/C:/path, or file:///C:/my%20pic.png
+        let after_scheme = &clean_href["file://".len()..];
+        let after_host = if after_scheme.to_ascii_lowercase().starts_with("localhost/") {
+            &after_scheme["localhost".len()..]
+        } else {
+            after_scheme
+        };
+        let mut decoded = percent_decode(after_host);
+        if has_leading_slash_drive_letter(&decoded) {
+            decoded.remove(0);
+        } else if cfg!(windows) {
+            let trimmed = decoded.trim_start_matches('/');
+            if trimmed.len() >= 2
+                && trimmed.as_bytes()[0].is_ascii_alphabetic()
+                && trimmed.as_bytes()[1] == b':'
+            {
+                decoded = trimmed.to_string();
+            }
+        }
+        PathBuf::from(decoded)
     } else {
-        let parent = doc_path.parent().ok_or_else(|| {
-            SidecarError::new(
-                ErrorCode::PathNotAuthorized,
-                "document path has no parent directory",
-            )
-        })?;
-        parent.join(href)
+        // Percent-decode relative or absolute local paths (markdown-it encodes
+        // spaces as `%20` and CJK characters as UTF-8 percent escapes).
+        let decoded = percent_decode(clean_href);
+        if Path::new(&decoded).is_absolute() {
+            PathBuf::from(decoded)
+        } else {
+            let parent = doc_path.parent().ok_or_else(|| {
+                SidecarError::new(
+                    ErrorCode::PathNotAuthorized,
+                    "document path has no parent directory",
+                )
+            })?;
+            parent.join(decoded)
+        }
     };
 
     let normalized = paths::normalize_long_path(&candidate)?;
-    let doc_parent = doc_path.parent().ok_or_else(|| {
-        SidecarError::new(
-            ErrorCode::PathNotAuthorized,
-            "document path has no parent directory",
-        )
-    })?;
-    let doc_root = paths::normalize_long_path(doc_parent)?;
+    let roots = authorized_roots_for_doc(doc_path, trusted_workspaces)?;
 
-    if !is_path_inside(&normalized, &doc_root) {
+    if !roots.iter().any(|root| is_path_inside(&normalized, root)) {
         return Err(SidecarError::new(
             ErrorCode::PathNotAuthorized,
             format!(
@@ -508,7 +735,10 @@ pub fn authorize_asset_path(doc_path: &Path, href: &str) -> Result<PathBuf, Side
     // Authoritative check: resolve symlinks/junctions on both sides. A lexical
     // match is not sufficient — the document directory may contain a link
     // whose target lies outside it (git symlink, NTFS junction).
-    if !paths::is_canonicalized_inside(&normalized, &doc_root) {
+    if !roots
+        .iter()
+        .any(|root| paths::is_canonicalized_inside(&normalized, root))
+    {
         return Err(SidecarError::new(
             ErrorCode::PathNotAuthorized,
             format!(
@@ -518,12 +748,22 @@ pub fn authorize_asset_path(doc_path: &Path, href: &str) -> Result<PathBuf, Side
         ));
     }
 
-    Ok(normalized)
+    // Collapse any `.` / `..` segments and resolve symlinks into a clean
+    // canonical path so the emitted custom-protocol URL has no `..` traversal
+    // segments (e.g. `docs/../assets/pic.png` → `assets/pic.png`).
+    let canonical = std::fs::canonicalize(&normalized).map_err(|e| {
+        SidecarError::new(
+            ErrorCode::FileNotFound,
+            format!("canonicalize {}: {e}", normalized.display()),
+        )
+    })?;
+    let clean = strip_verbatim_prefix(&canonical);
+    paths::normalize_long_path(Path::new(&clean))
 }
 
 /// True if `path` is equal to or a descendant of `root` (lexical, after
 /// component normalization — rejects `..` escape).
-fn is_path_inside(path: &Path, root: &Path) -> bool {
+pub(crate) fn is_path_inside(path: &Path, root: &Path) -> bool {
     let path_c = normalize_components(path);
     let root_c = normalize_components(root);
     if path_c.len() < root_c.len() {
@@ -553,6 +793,24 @@ fn normalize_components(path: &Path) -> Vec<String> {
 
 /// Read an authorized local asset for the custom protocol handler.
 pub fn read_authorized_asset(absolute: &Path) -> Result<(Vec<u8>, &'static str), SidecarError> {
+    let meta = std::fs::metadata(absolute).map_err(|e| {
+        let code = if e.kind() == std::io::ErrorKind::NotFound {
+            ErrorCode::FileNotFound
+        } else {
+            ErrorCode::FilePermissionDenied
+        };
+        SidecarError::new(code, format!("stat {}: {e}", absolute.display()))
+    })?;
+    if meta.len() > MAX_LOCAL_ASSET_BYTES {
+        return Err(SidecarError::new(
+            ErrorCode::UntrustedOperationBlocked,
+            format!(
+                "asset exceeds maximum preview size of {} MiB: {}",
+                MAX_LOCAL_ASSET_BYTES / (1024 * 1024),
+                absolute.display()
+            ),
+        ));
+    }
     let bytes = std::fs::read(absolute).map_err(|e| {
         let code = if e.kind() == std::io::ErrorKind::NotFound {
             ErrorCode::FileNotFound
@@ -573,12 +831,17 @@ fn mime_for_path(path: &Path) -> &'static str {
         .as_deref()
     {
         Some("png") => "image/png",
-        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("apng") => "image/apng",
+        Some("jpg") | Some("jpeg") | Some("jfif") => "image/jpeg",
         Some("gif") => "image/gif",
         Some("webp") => "image/webp",
+        Some("avif") => "image/avif",
         Some("svg") => "image/svg+xml",
         Some("bmp") => "image/bmp",
         Some("ico") => "image/x-icon",
+        Some("tif") | Some("tiff") => "image/tiff",
+        Some("heic") => "image/heic",
+        Some("heif") => "image/heif",
         Some("md") | Some("markdown") => "text/markdown; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("txt") => "text/plain; charset=utf-8",
@@ -612,19 +875,138 @@ mod tests {
         let doc = dir.path().join("note.md");
         fs::write(&doc, b"# hi").unwrap();
 
-        let ok = authorize_asset_path(&doc, "pic.png").unwrap();
+        let ok = authorize_asset_path_with_workspaces(&doc, "pic.png", &[]).unwrap();
         assert_eq!(ok, paths::normalize_long_path(&img).unwrap());
 
-        let escape = authorize_asset_path(&doc, "../secret.png");
+        let escape = authorize_asset_path_with_workspaces(&doc, "../secret.png", &[]);
         assert!(escape.is_err());
     }
 
     #[test]
+    fn asset_decodes_spaces_cjk_and_strips_query_fragment() {
+        let dir = TempDir::new().unwrap();
+        let sub = dir.path().join("figures");
+        fs::create_dir_all(&sub).unwrap();
+        let img = sub.join("测试 图片 #1.png");
+        fs::write(&img, b"png").unwrap();
+        let doc = dir.path().join("note.md");
+        fs::write(&doc, b"# hi").unwrap();
+
+        // markdown-it percent-encodes spaces, CJK, and literal `#` (`%23`),
+        // while `?v=2#center` is query + fragment to strip.
+        let href = "figures/%E6%B5%8B%E8%AF%95%20%E5%9B%BE%E7%89%87%20%231.png?v=2#center";
+        let ok = authorize_asset_path_with_workspaces(&doc, href, &[]).unwrap();
+        assert_eq!(ok, paths::normalize_long_path(&img).unwrap());
+    }
+
+    #[test]
+    fn asset_accepts_encoded_file_url_inside_doc_dir() {
+        let dir = TempDir::new().unwrap();
+        let img = dir.path().join("my chart.png");
+        fs::write(&img, b"png").unwrap();
+        let doc = dir.path().join("note.md");
+        fs::write(&doc, b"# hi").unwrap();
+
+        let abs = strip_verbatim_prefix(&paths::normalize_long_path(&img).unwrap())
+            .replace('\\', "/")
+            .replace(' ', "%20");
+        let file_url = format!("file:///{abs}");
+        let ok = authorize_asset_path_with_workspaces(&doc, &file_url, &[]).unwrap();
+        assert_eq!(ok, paths::normalize_long_path(&img).unwrap());
+    }
+
+    #[test]
+    fn asset_allows_parent_dir_when_workspace_trusted() {
+        let root = TempDir::new().unwrap();
+        let docs = root.path().join("docs");
+        let assets = root.path().join("assets");
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&assets).unwrap();
+
+        let doc = docs.join("guide.md");
+        let img = assets.join("diagram.png");
+        fs::write(&doc, b"# guide").unwrap();
+        fs::write(&img, b"png").unwrap();
+
+        // Untrusted: `../assets/diagram.png` is rejected.
+        let denied =
+            authorize_asset_path_with_workspaces(&doc, "../assets/diagram.png", &[]).unwrap_err();
+        assert_eq!(denied.code, ErrorCode::PathNotAuthorized);
+
+        // Trusted workspace containing the doc: allowed!
+        let ws = vec![root.path().to_string_lossy().into_owned()];
+        let ok = authorize_asset_path_with_workspaces(&doc, "../assets/diagram.png", &ws).unwrap();
+        assert_eq!(ok, paths::normalize_long_path(&img).unwrap());
+
+        // Document OUTSIDE the trusted workspace still cannot read from it.
+        let other = TempDir::new().unwrap();
+        let untrusted_doc = other.path().join("evil.md");
+        fs::write(&untrusted_doc, b"# evil").unwrap();
+        let cross_err =
+            authorize_asset_path_with_workspaces(&untrusted_doc, &img.to_string_lossy(), &ws)
+                .unwrap_err();
+        assert_eq!(cross_err.code, ErrorCode::PathNotAuthorized);
+    }
+
+    #[test]
+    fn batch_resolution_preserves_partial_success() {
+        let dir = TempDir::new().unwrap();
+        let img = dir.path().join("ok.png");
+        fs::write(&img, b"png").unwrap();
+        let doc = dir.path().join("note.md");
+        fs::write(&doc, b"# hi").unwrap();
+
+        let items = resolve_asset_batch(
+            &doc,
+            &[
+                "ok.png".into(),
+                "missing.png".into(),
+                "../escape.png".into(),
+            ],
+            &[],
+        );
+        assert_eq!(items.len(), 3);
+        assert!(items[0].ok);
+        assert!(items[0].url.is_some());
+        assert!(!items[1].ok);
+        assert_eq!(items[1].error_code.as_deref(), Some("FILE_NOT_FOUND"));
+        assert!(!items[2].ok);
+        assert_eq!(items[2].error_code.as_deref(), Some("PATH_NOT_AUTHORIZED"));
+    }
+
+    #[test]
     fn local_url_roundtrip_encoding() {
-        let path = r"D:\docs\我的\note-image.png";
+        let path = r"D:\docs\我的\note image.png";
         let url = build_local_asset_url(path);
+        #[cfg(windows)]
+        assert!(
+            url.starts_with("http://lmlocal.localhost/"),
+            "Windows WebView2 custom protocol URL must use http://lmlocal.localhost/: {url}"
+        );
+        #[cfg(not(windows))]
         assert!(url.starts_with("lmlocal://localhost/"));
+        assert!(
+            !url.contains('\\'),
+            "URL must not contain raw backslashes: {url}"
+        );
+
         let back = decode_local_asset_path(&url).unwrap();
         assert_eq!(back, PathBuf::from(path));
+    }
+
+    #[test]
+    fn decode_local_asset_path_accepts_all_tauri_uri_variants() {
+        let expected = PathBuf::from(r"C:\Users\demo\测试\my pic.png");
+        let cases = [
+            "http://lmlocal.localhost/C%3A/Users/demo/%E6%B5%8B%E8%AF%95/my%20pic.png",
+            "https://lmlocal.localhost/C%3A/Users/demo/%E6%B5%8B%E8%AF%95/my%20pic.png?v=1",
+            "http://lmlocal.localhost/C%3A%5CUsers%5Cdemo%5C%E6%B5%8B%E8%AF%95%5Cmy%20pic.png",
+            "lmlocal://localhost/C:/Users/demo/%E6%B5%8B%E8%AF%95/my%20pic.png",
+            "lmlocal:///C:/Users/demo/%E6%B5%8B%E8%AF%95/my%20pic.png#hash",
+        ];
+        for uri in cases {
+            let decoded = decode_local_asset_path(uri).unwrap();
+            assert_eq!(decoded, expected, "failed for URI: {uri}");
+        }
     }
 }
